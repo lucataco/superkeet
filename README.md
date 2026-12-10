@@ -4,19 +4,6 @@ Superkeet is a macOS menu bar app for local voice-to-text, powered by an embedde
 
 All transcription runs on-device through NVIDIA's Parakeet TDT 0.6B model via ONNX Runtime. No cloud APIs are involved.
 
-## Current focus
-
-This repo is still in active development. The app now favors a simpler setup-first flow over a dashboard-style UI:
-
-- Onboarding: welcome, permissions, output mode, Actions Mode (macOS 26), ready
-- Setup checks for engine, microphone, runtime directory, and input devices
-- Two shortcuts are supported: toggle recording and push-to-talk
-- Clipboard output is always on
-- Auto-paste is still available, but treated as an advanced option
-- Saved history is opt-in for privacy
-- Aggregate usage stats store counts and durations only, never transcribed text
-- Startup diagnostics are surfaced in the app when the Parakeet daemon fails
-
 ## Features
 
 - Menu bar app with no Dock icon
@@ -287,45 +274,6 @@ Portuguese, where "um" is a word.
 | Daemon socket | `~/Library/Caches/com.superkeet.app/Runtime/parakeet.sock` |
 | Daemon PID file | `~/Library/Caches/com.superkeet.app/Runtime/parakeet.pid` |
 | Model files | `~/Library/Application Support/parakeet/models/parakeet-tdt-0.6b-v3/` |
-
-## Architecture
-
-```text
-SuperkeetApp (SwiftUI + AppKit)
-    ├── MenuBarManager
-    ├── HotkeyManager
-    ├── MicrophoneTapHub (one shared input tap)
-    │       ├── AudioLevelMonitor
-    │       └── SpeechAnalyzerPartialSource (macOS 26, live command text)
-    ├── RecordingOverlayWindowController
-    ├── PasteService
-    ├── HistoryStore
-    └── ParakeetService
-            └── bundled parakeet serve
-                    ├── loads Parakeet model
-                    ├── loads Silero VAD
-                    ├── binds Unix socket
-                    └── accepts start/stop/status/shutdown commands
-```
-
-Superkeet communicates with the daemon over a Unix socket using JSON commands such as `start`, `stop`, `status`, and `shutdown`.
-
-## Project structure
-
-```text
-superkeet/
-├── Package.swift
-├── Resources/
-│   ├── Info.plist
-│   └── Superkeet.entitlements
-├── Sources/Superkeet/
-│   ├── SuperkeetApp.swift
-│   ├── Models/
-│   ├── Services/
-│   └── Views/
-└── Tests/
-    └── SuperkeetTests/
-```
 
 ## Security Notes
 

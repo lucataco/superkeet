@@ -67,6 +67,8 @@ struct NativeAppRecipe: Equatable, Sendable {
     }
 
     static var ruleCount: Int { rules.count }
+    /// Every chord a recipe can press, for the check that the feature guide lists them all.
+    static var ruleShortcuts: [KeyboardShortcut] { rules.compactMap { KeyboardShortcut(keys: $0.keys) } }
     static let expectedRuleCount = 13
 
     private static func captureRecipe(in clause: String) -> NativeAppRecipe? {

@@ -19,6 +19,8 @@ opt_in_rules:
   - empty_count
   - empty_string
   - fatal_error_message
+  - convenience_type
+  - final_test_case
 
 included:
   - Sources
@@ -30,3 +32,24 @@ excluded:
   - DerivedData
   - dist
   - .release
+
+# Project conventions as checks. Each replaces a sentence that used to live in AGENTS.md or
+# CONTRIBUTING.md; the message says what to do instead.
+custom_rules:
+  no_print:
+    name: "No print"
+    regex: '\b(print|debugPrint|NSLog|dump)\s*\('
+    included: 'Sources/.*\.swift'
+    match_kinds: [identifier]
+    message: "Log with os.log: Logger(subsystem: \"com.superkeet.app\", category: \"…\")."
+    severity: error
+  logger_subsystem:
+    name: "Logger subsystem"
+    regex: 'Logger\(subsystem:\s*"(?!com\.superkeet\.app")'
+    message: "Every Logger uses the subsystem \"com.superkeet.app\"; vary the category."
+    severity: error
+  final_class:
+    name: "Final class"
+    regex: '^(?![^\n]*\bfinal\b)[ \t]*(?:[@\w()]+[ \t]+)*class[ \t]+[A-Z]'
+    message: "Classes are final unless something subclasses them; if one must, disable this rule on that line and say why."
+    severity: error
