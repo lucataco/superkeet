@@ -10,6 +10,9 @@ struct TranscriptionRecord: Identifiable, Codable {
     let wordCount: Int
     let activeAppName: String
     let activeAppBundleId: String
+    /// Milliseconds from the end of the recording to its transcript arriving. Nil for records
+    /// saved before this was measured.
+    let transcriptionMilliseconds: Int?
 
     var wordsPerMinute: Double {
         guard durationSeconds > 0 else { return 0 }
@@ -23,7 +26,8 @@ struct TranscriptionRecord: Identifiable, Codable {
         activeAppName: String,
         activeAppBundleId: String,
         rawText: String? = nil,
-        isPartial: Bool? = nil
+        isPartial: Bool? = nil,
+        transcriptionMilliseconds: Int? = nil
     ) {
         self.id = UUID()
         self.text = text
@@ -34,12 +38,14 @@ struct TranscriptionRecord: Identifiable, Codable {
         self.wordCount = text.split(whereSeparator: { $0.isWhitespace }).count
         self.activeAppName = activeAppName
         self.activeAppBundleId = activeAppBundleId
+        self.transcriptionMilliseconds = transcriptionMilliseconds
     }
 }
 
 extension TranscriptionRecord {
     private enum CodingKeys: String, CodingKey {
         case id, text, rawText, isPartial, timestamp, durationSeconds, wordCount, activeAppName, activeAppBundleId
+        case transcriptionMilliseconds
     }
 
     /// Only `text` is required. Missing fields get neutral defaults, so a record written by an
@@ -57,5 +63,6 @@ extension TranscriptionRecord {
             ?? text.split(whereSeparator: { $0.isWhitespace }).count
         self.activeAppName = try container.decodeIfPresent(String.self, forKey: .activeAppName) ?? ""
         self.activeAppBundleId = try container.decodeIfPresent(String.self, forKey: .activeAppBundleId) ?? ""
+        self.transcriptionMilliseconds = try container.decodeIfPresent(Int.self, forKey: .transcriptionMilliseconds)
     }
 }

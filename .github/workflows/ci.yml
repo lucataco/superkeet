@@ -39,17 +39,19 @@ jobs:
       - name: Install SwiftLint
         run: ./scripts/install_swiftlint.sh
 
+      # One step of scripts/check.sh each, so a failure names its stage. The runner is macos-26
+      # so the Foundation Models (Actions Mode) code path is compiled in.
       - name: Lint
-        run: '"$SWIFTLINT" lint --strict'
+        run: ./scripts/check.sh lint
 
       - name: Build app
-        run: swift build
+        run: ./scripts/check.sh build
 
       - name: Build app (release)
-        run: swift build -c release
+        run: ./scripts/check.sh release
 
       - name: Run test suite
-        run: swift test
+        run: ./scripts/check.sh test
 
-      - name: Test audio regression scoring
-        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - name: Test scripts
+        run: ./scripts/check.sh scripts

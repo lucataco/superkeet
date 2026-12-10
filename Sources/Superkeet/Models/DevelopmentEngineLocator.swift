@@ -14,7 +14,7 @@ enum DevelopmentEngineSelection: Equatable {
 
 enum DevelopmentEngineLocator {
     static let repositoryURL = "https://github.com/lucataco/parakeet-cli.git"
-    static let repositoryRef = "v0.1.13"
+    static let repositoryRef = "v0.1.14"
 
     static func select(
         environment: [String: String] = ProcessInfo.processInfo.environment,

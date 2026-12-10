@@ -134,4 +134,17 @@ final class TranscriptProtocolTests: XCTestCase {
         XCTAssertTrue(TranscriptEvent(type: "complete", sessionID: "one", text: "recovered", status: "ok", droppedSamples: 1).isPartial)
         XCTAssertFalse(TranscriptEvent(type: "complete", sessionID: "one", text: "full", status: "ok", failedSegments: 0, droppedSamples: 0).isPartial)
     }
+
+    func testCompletionSaysWhenTheMicrophoneWasLost() throws {
+        var stream = TranscriptEventStream()
+        let wire = #"{"type":"complete","session_id":"one","status":"partial","text":"Send the report","capture_lost":true,"failed_segments":0,"dropped_samples":0,"message":"Audio capture disconnected"}"# + "\n"
+        let lost = try stream.append(Data(wire.utf8))
+        XCTAssertEqual(lost.first?.captureLost, true)
+        XCTAssertEqual(lost.first?.isPartial, true)
+        XCTAssertEqual(lost.first?.text, "Send the report")
+        // Engines before 0.1.14 do not send the field.
+        let older = try stream.append(try frame("Send the report"))
+        XCTAssertNil(older.first?.captureLost)
+        try stream.finish()
+    }
 }

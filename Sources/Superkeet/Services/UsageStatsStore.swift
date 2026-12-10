@@ -12,11 +12,16 @@ final class UsageStatsStore: ObservableObject, @unchecked Sendable {
         var words: Int
         var seconds: Double
         var sessions: Int
+        /// Total wait between the end of a recording and its transcript, over `timedSessions`.
+        var transcriptionMilliseconds: Int
+        var timedSessions: Int
 
-        init(words: Int, seconds: Double, sessions: Int) {
+        init(words: Int, seconds: Double, sessions: Int, transcriptionMilliseconds: Int = 0, timedSessions: Int = 0) {
             self.words = words
             self.seconds = seconds
             self.sessions = sessions
+            self.transcriptionMilliseconds = transcriptionMilliseconds
+            self.timedSessions = timedSessions
         }
 
         /// Missing counters read as zero so a file from another version still loads.
@@ -25,6 +30,8 @@ final class UsageStatsStore: ObservableObject, @unchecked Sendable {
             words = try container.decodeIfPresent(Int.self, forKey: .words) ?? 0
             seconds = try container.decodeIfPresent(Double.self, forKey: .seconds) ?? 0
             sessions = try container.decodeIfPresent(Int.self, forKey: .sessions) ?? 0
+            transcriptionMilliseconds = try container.decodeIfPresent(Int.self, forKey: .transcriptionMilliseconds) ?? 0
+            timedSessions = try container.decodeIfPresent(Int.self, forKey: .timedSessions) ?? 0
         }
     }
 
@@ -57,11 +64,14 @@ final class UsageStatsStore: ObservableObject, @unchecked Sendable {
         load()
     }
 
-    func record(wordCount: Int, durationSeconds: Double) {
-        record(wordCount: wordCount, durationSeconds: durationSeconds, on: Date())
+    func record(wordCount: Int, durationSeconds: Double, transcriptionMilliseconds: Int? = nil) {
+        record(
+            wordCount: wordCount, durationSeconds: durationSeconds,
+            transcriptionMilliseconds: transcriptionMilliseconds, on: Date()
+        )
     }
 
-    func record(wordCount: Int, durationSeconds: Double, on date: Date) {
+    func record(wordCount: Int, durationSeconds: Double, transcriptionMilliseconds: Int? = nil, on date: Date) {
         dispatchPrecondition(condition: .onQueue(.main))
         guard wordCount > 0 || durationSeconds > 0 else { return }
         let key = Self.dayFormatter.string(from: date)
@@ -69,6 +79,10 @@ final class UsageStatsStore: ObservableObject, @unchecked Sendable {
         bucket.words += wordCount
         bucket.seconds += durationSeconds
         bucket.sessions += 1
+        if let transcriptionMilliseconds, transcriptionMilliseconds >= 0 {
+            bucket.transcriptionMilliseconds += transcriptionMilliseconds
+            bucket.timedSessions += 1
+        }
         buckets[key] = bucket
         save()
     }
@@ -98,6 +112,19 @@ final class UsageStatsStore: ObservableObject, @unchecked Sendable {
 
     var hasData: Bool {
         totalSessions > 0
+    }
+
+    /// Average wait from the end of a recording to its transcript, over the recordings that were
+    /// timed. Nil until one has been.
+    var averageTranscriptionSeconds: Double? {
+        Self.averageTranscriptionSeconds(in: buckets)
+    }
+
+    static func averageTranscriptionSeconds(in buckets: [String: DayBucket]) -> Double? {
+        let timed = buckets.values.reduce(0) { $0 + $1.timedSessions }
+        guard timed > 0 else { return nil }
+        let milliseconds = buckets.values.reduce(0) { $0 + $1.transcriptionMilliseconds }
+        return Double(milliseconds) / Double(timed) / 1000
     }
 
     var averageWordsPerMinute: Double {

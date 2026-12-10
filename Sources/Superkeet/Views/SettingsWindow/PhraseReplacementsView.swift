@@ -40,7 +40,7 @@ struct PhraseReplacementsView: View {
         } header: {
             Text("Personal Phrase Replacements")
         } footer: {
-            Text("Explicit, whole-phrase replacements after recognition. App-specific rules take priority. Use a narrow phrase such as ‘off middleware’, rather than replacing ‘off’ everywhere. These rules do not bias the speech model.")
+            Text("Explicit, whole-phrase replacements after recognition. App-specific rules take priority. Use a narrow phrase such as ‘off middleware’, rather than replacing ‘off’ everywhere. These rules do not change what the speech model hears; for names it gets wrong, add them to Vocabulary above.")
         }
     }
 }

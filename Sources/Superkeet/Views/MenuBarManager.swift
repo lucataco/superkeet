@@ -26,6 +26,16 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
     private var sessionStatusCancellable: AnyCancellable?
     private var actionStateCancellable: AnyCancellable?
 
+    /// A push-to-talk press too young to know whether it was meant. The take records from the
+    /// first moment, but nothing is shown or played until the hold has lasted
+    /// `PTTHotkeyPolicy.provisionalWindow`, so fn+arrow or a brushed key leaves no trace.
+    private struct ProvisionalPress {
+        let takeID: UUID
+        var feedback: [@MainActor () -> Void] = []
+    }
+    private var provisionalPress: ProvisionalPress?
+    private var provisionalConfirmation: DispatchWorkItem?
+
     func setup() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
 
@@ -195,6 +205,11 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
 
     private func addRecoveryItems(to menu: NSMenu) {
         let raw = parakeetService.lastRawTranscription
+        let pasteItem = NSMenuItem(title: "Paste Last Transcript", action: #selector(pasteLastTranscript), keyEquivalent: "")
+        pasteItem.target = self
+        pasteItem.isEnabled = !parakeetService.lastTranscription.isEmpty && parakeetService.take == nil && hotkeyManager.accessibilityGranted
+        MenuKeyEquivalent(keyCode: settings.pasteLastHotkeyKeyCode, modifierFlags: settings.pasteLastHotkeyModifierFlags)?.apply(to: pasteItem)
+        menu.addItem(pasteItem)
         let actions: [(String, Selector, Bool)] = [
             ("Copy Last Transcript", #selector(copyLastTranscript), !parakeetService.lastTranscription.isEmpty),
             ("Copy Original Transcript", #selector(copyOriginalTranscript), !raw.isEmpty && raw != parakeetService.lastTranscription),
@@ -211,6 +226,31 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
 
     @objc private func copyLastTranscript() {
         PasteService.shared.copyToClipboard(parakeetService.lastTranscription)
+    }
+
+    /// Pastes the most recent transcript into the frontmost app, from the shortcut or the menu.
+    @MainActor
+    @objc func pasteLastTranscript() {
+        guard parakeetService.take == nil, !parakeetService.lastTranscription.isEmpty,
+              let target = NSWorkspace.shared.frontmostApplication?.processIdentifier else {
+            NSSound.beep()
+            return
+        }
+        Task { @MainActor in
+            await Self.waitForModifiersToLift()
+            self.parakeetService.pasteLastTranscription(into: target)
+        }
+    }
+
+    /// The shortcut's own modifiers are still down when it fires, and a ⌘V posted on top of them
+    /// can reach the app as a different shortcut. Waits for them, but not for long.
+    private static func waitForModifiersToLift(timeout: Duration = .milliseconds(600)) async {
+        let modifiers: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline,
+              !CGEventSource.flagsState(.combinedSessionState).isDisjoint(with: modifiers) {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
     }
 
     @objc private func copyOriginalTranscript() {
@@ -253,7 +293,7 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
     }
 
     @MainActor
-    private func beginTake(kind: Take.Kind, trigger: Take.Trigger) {
+    private func beginTake(kind: Take.Kind, trigger: Take.Trigger, provisional: Bool = false) {
         guard let take = parakeetService.requestTake(kind: kind, trigger: trigger) else {
             if parakeetService.take?.phase == .transcribing {
                 menuBarLog.info("Recording requested while the previous take is still transcribing")
@@ -262,11 +302,13 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
             }
             return
         }
+        if provisional { beginProvisionalPress(for: take.id) }
         updateMenuBarIcon(recording: false)
-        if isWaitingForEngine {
+        whenConfirmed(take.id) { [weak self] in
             // Starting the engine can take seconds (a model load, or the download on first use).
-            parakeetService.sessionStatus = RecordingStartFeedback.waitingForEngine.status
-            if !listeningSession.isActive { RecordingOverlayWindowController.shared.showStarting() }
+            guard let self, self.parakeetService.take?.id == take.id, self.isWaitingForEngine else { return }
+            self.parakeetService.sessionStatus = RecordingStartFeedback.waitingForEngine.status
+            if !self.listeningSession.isActive { RecordingOverlayWindowController.shared.showStarting() }
         }
 
         Task { @MainActor in
@@ -282,8 +324,10 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
         guard await MicrophoneAccess.ensureAccess() else {
             menuBarLog.error("Recording blocked: microphone access denied")
             guard isCurrent() else { return }
-            startFailed(.microphoneDenied)
-            reportMicrophoneDenied()
+            whenConfirmed(take.id) { [weak self] in
+                self?.startFailed(.microphoneDenied)
+                self?.reportMicrophoneDenied()
+            }
             return
         }
         guard isCurrent() else { return }
@@ -298,7 +342,7 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
             if error is CancellationError {
                 teardownRecordingUI(hideOverlay: true)
             } else {
-                startFailed(.engineFailed)
+                whenConfirmed(take.id) { [weak self] in self?.startFailed(.engineFailed) }
             }
             return
         }
@@ -310,10 +354,16 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
         case .superseded:
             return
         case .failed:
-            startFailed(.notStarted)
+            whenConfirmed(take.id) { [weak self] in self?.startFailed(.notStarted) }
             return
         }
 
+        whenConfirmed(take.id) { [weak self] in self?.presentRecordingStarted(take) }
+    }
+
+    @MainActor
+    private func presentRecordingStarted(_ take: Take) {
+        guard parakeetService.take?.id == take.id else { return }
         updateMenuBarIcon(recording: true)
         guard !listeningSession.isActive else { return }
         CaptureSoundPlayer.play(.start)
@@ -323,6 +373,55 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
             AudioLevelMonitor.shared.startMonitoring()
             RecordingOverlayWindowController.shared.show()
         }
+    }
+
+    // MARK: - Provisional push-to-talk
+
+    private func beginProvisionalPress(for takeID: UUID) {
+        provisionalConfirmation?.cancel()
+        provisionalPress = ProvisionalPress(takeID: takeID)
+        let confirmation = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.confirmProvisionalPress(takeID) }
+        }
+        provisionalConfirmation = confirmation
+        DispatchQueue.main.asyncAfter(deadline: .now() + PTTHotkeyPolicy.provisionalWindow, execute: confirmation)
+    }
+
+    /// Runs `feedback` now, or once the press that opened the take has lasted long enough. A
+    /// discarded press drops it.
+    private func whenConfirmed(_ takeID: UUID, _ feedback: @escaping @MainActor () -> Void) {
+        if provisionalPress?.takeID == takeID {
+            provisionalPress?.feedback.append(feedback)
+        } else {
+            feedback()
+        }
+    }
+
+    /// The press was meant: shows and plays whatever was held back. With no take named, confirms
+    /// whichever press is open.
+    private func confirmProvisionalPress(_ takeID: UUID? = nil) {
+        guard let press = provisionalPress, takeID == nil || press.takeID == takeID else { return }
+        dropProvisionalPress()
+        press.feedback.forEach { $0() }
+        updateMenuBarIcon(recording: settings.isRecording)
+    }
+
+    private func dropProvisionalPress() {
+        provisionalConfirmation?.cancel()
+        provisionalConfirmation = nil
+        provisionalPress = nil
+    }
+
+    /// The push-to-talk press was a tap or the start of another shortcut. Ends its take without a
+    /// sound or a notice.
+    @MainActor
+    func discardPushToTalk() {
+        dropProvisionalPress()
+        guard let take = parakeetService.take, take.trigger == .pushToTalk, take.isOpen else { return }
+        menuBarLog.info("Discarding a push-to-talk take that was not meant")
+        parakeetService.cancelRecording()
+        parakeetService.sessionStatus = "Ready"
+        teardownRecordingUI(hideOverlay: true)
     }
 
     /// A listening session ends here, since no engine state change would come to re-arm it.
@@ -388,6 +487,7 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
 
     @MainActor
     private func cancelTake(statusIfPending: String) {
+        dropProvisionalPress()
         let wasPending = isTakePending
         parakeetService.cancelRecording()
         if wasPending { parakeetService.sessionStatus = statusIfPending }
@@ -483,6 +583,7 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
     @objc private func openAccessibilitySettings() {
         _ = hotkeyManager.checkAccessibility()
         SystemSettingsLinks.openAccessibility()
+        AccessibilityGrantRecovery.shared.noteOpenedSettings()
         hotkeyManager.accessibilityGranted = hotkeyManager.checkAccessibilitySilently()
     }
 
@@ -492,6 +593,8 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
 
     func updateMenuBarIcon(recording: Bool) {
         dispatchPrecondition(condition: .onQueue(.main))
+        // A press that may yet be discarded must not flash the icon.
+        guard provisionalPress == nil else { return }
         if recording, speculation.listening == nil, !listeningSession.isActive {
             let config = NSImage.SymbolConfiguration(paletteColors: [.systemRed])
             if let image = NSImage(systemSymbolName: "mic.fill", accessibilityDescription: "Superkeet - Recording")?
@@ -508,6 +611,7 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
 
     func updateMenuBarIconForAction(active: Bool) {
         dispatchPrecondition(condition: .onQueue(.main))
+        guard provisionalPress == nil else { return }
         let listening = speculation.listening != nil || listeningSession.isActive
         guard !settings.isRecording || listening else { return }
         if active {
@@ -556,11 +660,13 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
     @MainActor
     func startRecordingOnly() {
         guard !settings.isRecording && !recordingRequested else { return }
-        beginTake(kind: .dictation, trigger: .pushToTalk)
+        beginTake(kind: .dictation, trigger: .pushToTalk, provisional: true)
     }
 
     @MainActor
     func stopPushToTalk() {
+        // A release this handler sees was a real hold, even if the confirmation has not fired yet.
+        confirmProvisionalPress()
         guard let take = parakeetService.take, take.trigger == .pushToTalk, take.isOpen else { return }
         if take.isPending {
             cancelTake(statusIfPending: RecordingStartFeedback.releasedEarly.status)
@@ -585,7 +691,7 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
     @MainActor
     func startCommandPushToTalk() {
         guard settings.actionsEnabled, !settings.isRecording, !recordingRequested else { return }
-        beginTake(kind: .command, trigger: .pushToTalk)
+        beginTake(kind: .command, trigger: .pushToTalk, provisional: true)
     }
 
     var isRecordingStartPending: Bool { recordingRequested }

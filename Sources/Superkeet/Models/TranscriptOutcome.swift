@@ -5,6 +5,8 @@ enum TranscriptOutcome: Equatable, Sendable {
     case pasted
     case done
     case partial
+    /// The microphone disconnected mid-take; what it heard was delivered.
+    case microphoneLost
     case noSpeech
     case failed
     case command
@@ -16,6 +18,7 @@ enum TranscriptOutcome: Equatable, Sendable {
         case .pasted: return "Pasted"
         case .done: return "Done"
         case .partial: return "Some speech missed"
+        case .microphoneLost: return "Microphone disconnected"
         case .noSpeech: return "No speech detected"
         case .failed: return "Transcription failed"
         case .command: return "Working on it…"
@@ -28,6 +31,7 @@ enum TranscriptOutcome: Equatable, Sendable {
         case .copied: return "doc.on.clipboard.fill"
         case .pasted, .done: return "checkmark.circle.fill"
         case .partial: return "exclamationmark.triangle.fill"
+        case .microphoneLost: return "mic.badge.xmark"
         case .noSpeech: return "mic.slash.fill"
         case .failed: return "xmark.octagon.fill"
         case .command: return "wand.and.stars"
@@ -43,7 +47,7 @@ enum TranscriptOutcome: Equatable, Sendable {
         switch self {
         case .copied, .pasted: return .success
         case .done, .noSpeech, .command, .ignored: return .neutral
-        case .partial: return .warning
+        case .partial, .microphoneLost: return .warning
         case .failed: return .failure
         }
     }
@@ -58,7 +62,8 @@ enum TranscriptOutcome: Equatable, Sendable {
 
     var showsInOverlay: Bool { self != .command }
 
-    static func forDictation(delivery: PasteDelivery, isPartial: Bool) -> TranscriptOutcome {
+    static func forDictation(delivery: PasteDelivery, isPartial: Bool, microphoneLost: Bool = false) -> TranscriptOutcome {
+        if microphoneLost { return .microphoneLost }
         if isPartial { return .partial }
         switch delivery {
         case .pasted: return .pasted

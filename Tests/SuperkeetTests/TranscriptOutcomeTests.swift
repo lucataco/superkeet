@@ -28,10 +28,19 @@ final class TranscriptOutcomeTests: XCTestCase {
     }
 
     func testEveryOutcomeHasALabelAndSymbol() {
-        for outcome in [TranscriptOutcome.copied, .pasted, .done, .partial, .noSpeech, .failed, .command] {
+        for outcome in [TranscriptOutcome.copied, .pasted, .done, .partial, .microphoneLost, .noSpeech, .failed, .command] {
             XCTAssertFalse(outcome.label.isEmpty)
             XCTAssertFalse(outcome.symbolName.isEmpty)
         }
+    }
+
+    func testMicrophoneLostIsAWarningWhateverTheDelivery() {
+        XCTAssertEqual(TranscriptOutcome.forDictation(delivery: .pasted, isPartial: false, microphoneLost: true), .microphoneLost)
+        XCTAssertEqual(TranscriptOutcome.forDictation(delivery: .copied, isPartial: true, microphoneLost: true), .microphoneLost)
+        XCTAssertEqual(TranscriptOutcome.forDictation(delivery: .pasted, isPartial: true), .partial)
+        XCTAssertEqual(TranscriptOutcome.forDictation(delivery: .pasted, isPartial: false), .pasted)
+        XCTAssertEqual(TranscriptOutcome.microphoneLost.severity, .warning)
+        XCTAssertNotEqual(TranscriptOutcome.microphoneLost.label, TranscriptOutcome.partial.label)
     }
 
     func testOutcomeEventsAreDistinctEvenWhenOutcomesRepeat() {

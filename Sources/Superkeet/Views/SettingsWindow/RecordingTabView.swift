@@ -19,6 +19,8 @@ struct RecordingTabView: View {
             )
 
             Form {
+                VocabularyView()
+
                 PhraseReplacementsView()
 
                 Section {
@@ -55,7 +57,7 @@ struct RecordingTabView: View {
                 } header: {
                     Text("Engine")
                 } footer: {
-                    Text("Stopping the speech engine frees about 1.8 GB of memory. It restarts automatically on your next recording, which takes about a second.")
+                    Text("Stopping the speech engine frees about 1.8 GB of memory. It restarts on your next recording, which begins right away; that one transcript arrives about a second later than usual.")
                 }
 
                 if AppleIntelligenceAvailability.osSupportsActionsMode {

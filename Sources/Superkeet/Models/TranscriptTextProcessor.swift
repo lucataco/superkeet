@@ -28,11 +28,16 @@ extension PhraseReplacement {
 enum TranscriptTextProcessor {
     static func process(
         _ raw: String, removeFillers: Bool, replacements: [PhraseReplacement],
-        bundleID: String, spokenCommands: Bool
+        bundleID: String, spokenCommands: Bool, spokenFormatting: Bool = false,
+        vocabulary: [VocabularyEntry] = []
     ) -> String {
-        var text = spokenCommands ? applySpokenCommands(raw) : raw
+        // First, so everything after it sees the names as the user spells them.
+        var text = VocabularyCorrector.apply(raw, entries: vocabulary)
+        if spokenCommands { text = applySpokenCommands(text) }
         text = replacePhrases(text, rules: replacements, bundleID: bundleID)
         if removeFillers { text = FillerWordCleaner.clean(text) }
+        // Last, so corrections and replacements work on the words as they were spoken.
+        if spokenFormatting { text = SpokenFormatting.apply(text) }
         return text
     }
 

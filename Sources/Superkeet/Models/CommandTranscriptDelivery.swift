@@ -9,7 +9,8 @@ enum CommandTranscriptDelivery: Equatable {
 
     static func decide(
         event: TranscriptEvent, commandMode: Bool,
-        replacements: [PhraseReplacement], bundleID: String
+        replacements: [PhraseReplacement], bundleID: String,
+        vocabulary: [VocabularyEntry] = []
     ) -> Self {
         guard commandMode else { return .dictation }
         if event.isPartial {
@@ -18,7 +19,9 @@ enum CommandTranscriptDelivery: Equatable {
         }
         let raw = event.text ?? ""
         guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .empty }
-        let corrected = TranscriptTextProcessor.replacePhrases(raw, rules: replacements, bundleID: bundleID)
+        let corrected = TranscriptTextProcessor.replacePhrases(
+            VocabularyCorrector.apply(raw, entries: vocabulary), rules: replacements, bundleID: bundleID
+        )
         guard !CommandLeadIn.isAcknowledgement(corrected) else { return .ignored }
         return .command(corrected)
     }

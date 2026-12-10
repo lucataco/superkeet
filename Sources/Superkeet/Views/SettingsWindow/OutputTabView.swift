@@ -19,12 +19,17 @@ struct OutputTabView: View {
                     settingToggle(
                         isOn: $settings.fillerWordRemovalEnabled,
                         title: "Remove Filler Words",
-                        subtitle: "Drop ‘uh’ and ‘um’ from transcripts"
+                        subtitle: "Drop ‘uh’ and ‘um’ from transcripts. For English: ‘um’ is a word in German and Portuguese"
                     )
                     settingToggle(
                         isOn: $settings.spokenCorrectionsEnabled,
                         title: "Spoken Correction Commands",
                         subtitle: "Say ‘scratch that’, ‘replace X with Y’, or ‘undo last correction’ as its own sentence"
+                    )
+                    settingToggle(
+                        isOn: $settings.spokenFormattingEnabled,
+                        title: "Spoken Formatting",
+                        subtitle: "Say ‘new line’ or ‘new paragraph’ for a line break, and ‘open quote’ … ‘close quote’ for quotation marks"
                     )
                 } header: {
                     Text("Transcription")
@@ -43,6 +48,11 @@ struct OutputTabView: View {
                             isOn: $settings.clipboardCopyEnabled,
                             title: "Keep Transcript on Clipboard",
                             subtitle: "Off restores whatever you had copied before the paste"
+                        )
+                        settingToggle(
+                            isOn: $settings.continueDictationEnabled,
+                            title: "Join Consecutive Dictations",
+                            subtitle: "Add a space before a dictation that follows another, when you haven't typed or clicked in between"
                         )
                     }
                 } header: {
@@ -87,7 +97,7 @@ struct OutputTabView: View {
                         rowLabel(
                             "Usage Stats",
                             usageStats.hasData
-                                ? "\(usageStats.totalWords) words across \(usageStats.totalSessions) session\(usageStats.totalSessions == 1 ? "" : "s")"
+                                ? "\(usageStats.totalWords) words across \(usageStats.totalSessions) session\(usageStats.totalSessions == 1 ? "" : "s")\(averageWaitSuffix)"
                                 : "No usage stats saved yet"
                         )
                     }
@@ -140,6 +150,12 @@ struct OutputTabView: View {
         } message: {
             Text("This clears aggregate counts like words dictated, average speaking rate, and time saved. It does not affect saved transcription history.")
         }
+    }
+
+    /// How long transcripts take to arrive, so a slowdown shows up without a stopwatch.
+    private var averageWaitSuffix: String {
+        guard let seconds = usageStats.averageTranscriptionSeconds else { return "" }
+        return String(format: " · %.1f s average wait for text", seconds)
     }
 
     private func behaviorRow(_ label: String, detail: String) -> some View {

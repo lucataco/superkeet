@@ -556,7 +556,7 @@ Superkeet also asks these observations for the element tree only
 (`include_screenshot: false`) unless the model explicitly asked for a
 screenshot, since it cannot see images.
 
-Command Mode uses **phrase replacements only**, so a rule such as
+Command Mode uses **vocabulary corrections and phrase replacements only**, so a rule such as
 `categolabs → catacolabs` can correct a spoken domain. Its app-scoped rules use the
 app active when recording started. Filler removal and dictation's spoken-editing
 commands do not alter command arguments. An incomplete/partial command shows a

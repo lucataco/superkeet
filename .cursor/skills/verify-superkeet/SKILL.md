@@ -184,6 +184,6 @@ Both helpers are executable. Invoke the CuaDriver adapter through the wrapper ra
 python3 -m unittest discover -s .cursor/skills/verify-superkeet/scripts -p 'test_*.py'
 ```
 
-The helper tests cover window selection, AX reads, disclosure checks, and PID identity during cleanup. They start stand-in processes named `Superkeet`, so run them outside a live verification session. The repository's ordinary `scripts/test_*.py` discovery does not include these tests.
+The helper tests cover window selection, AX reads, disclosure checks, and PID identity during cleanup. They start stand-in processes named `Superkeet`, so run them outside a live verification session. `scripts/check.sh scripts` runs them too, after the repository's own `scripts/test_*.py`.
 
 After UI or workflow changes, use `/maintain-verification-skill` to update this skill and its feature map. In pi, invoke the installed skill as `/skill:maintain-verification-skill`.

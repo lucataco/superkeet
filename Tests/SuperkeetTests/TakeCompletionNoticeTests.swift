@@ -34,6 +34,21 @@ final class TakeCompletionNoticeTests: XCTestCase {
         XCTAssertNil(notice.settingsDetail)
     }
 
+    func testMicrophoneLostMidTakeSaysSoAndOutranksPartial() {
+        let lost = TakeCompletionNotice.resolve(isPartial: true, processedText: "Send the report", microphoneLost: true)
+        XCTAssertEqual(lost, .microphoneLost)
+        XCTAssertEqual(lost.settingsDetail, lost.statusText)
+        XCTAssertTrue(lost.statusText.contains("microphone disconnected"))
+        XCTAssertEqual(
+            TakeCompletionNotice.resolve(isPartial: false, processedText: "Send the report", microphoneLost: true),
+            .microphoneLost
+        )
+    }
+
+    func testMicrophoneLostWithNothingHeardReadsAsNoSpeech() {
+        XCTAssertEqual(TakeCompletionNotice.resolve(isPartial: true, processedText: "", microphoneLost: true), .noSpeech)
+    }
+
     func testEmptyEngineTextReadsAsNoSpeech() {
         XCTAssertEqual(TakeCompletionNotice.resolve(isPartial: false, processedText: "").statusText, "No speech detected")
         XCTAssertEqual(TakeCompletionNotice.resolve(isPartial: true, processedText: "").statusText, "No speech detected")

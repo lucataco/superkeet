@@ -35,10 +35,10 @@ final class PasteServiceTests: XCTestCase {
 
         let deliveries = Deliveries()
 
-        func deliver(target: pid_t? = 42, autoPaste: Bool = true) {
+        func deliver(target: pid_t? = 42, autoPaste: Bool = true, pasteText: String? = nil, keepOnClipboard: Bool = false) {
             let deliveries = self.deliveries
-            service.deliverText("transcript", decision: OutputRouting.decision(
-                keepOnClipboardAfterPaste: false, autoPasteEnabled: autoPaste, saveHistoryEnabled: false
+            service.deliverText("transcript", pasteText: pasteText, decision: OutputRouting.decision(
+                keepOnClipboardAfterPaste: keepOnClipboard, autoPasteEnabled: autoPaste, saveHistoryEnabled: false
             ), targetProcessIdentifier: target, onDelivered: { deliveries.append($0) })
         }
 
@@ -66,6 +66,60 @@ final class PasteServiceTests: XCTestCase {
         XCTAssertTrue(harness.pasted.isEmpty)
         XCTAssertTrue(harness.scheduled.isEmpty)
         XCTAssertEqual(harness.issues.count, 1)
+    }
+
+    func testJoinedFormIsPastedAndThePlainTranscriptIsLeftOnTheClipboard() {
+        let harness = Harness()
+        harness.deliver(pasteText: " transcript", keepOnClipboard: true)
+        harness.advance()
+        XCTAssertEqual(harness.pasted, [" transcript"])
+        XCTAssertEqual(harness.delays.last, PasteService.clipboardRestoreDelay)
+        harness.advance()
+        XCTAssertEqual(harness.pasteboard.string(forType: .string), "transcript")
+        XCTAssertTrue(harness.scheduled.isEmpty)
+    }
+
+    func testJoinedFormIsNotLeftBehindWhenThePasteCannotHappen() {
+        let unactivatable = Harness()
+        unactivatable.activationSucceeds = false
+        unactivatable.deliver(pasteText: " transcript", keepOnClipboard: true)
+        XCTAssertEqual(unactivatable.pasteboard.string(forType: .string), "transcript")
+
+        let lostFocus = Harness()
+        lostFocus.deliver(pasteText: " transcript", keepOnClipboard: true)
+        lostFocus.targetReady = false
+        lostFocus.advance()
+        XCTAssertTrue(lostFocus.pasted.isEmpty)
+        XCTAssertEqual(lostFocus.pasteboard.string(forType: .string), "transcript")
+    }
+
+    func testJoinedFormNeverReplacesSomethingCopiedAfterThePaste() {
+        let harness = Harness()
+        harness.deliver(pasteText: " transcript", keepOnClipboard: true)
+        harness.advance()
+        harness.service.copyToClipboard("new clipboard")
+        harness.advance()
+        XCTAssertEqual(harness.pasteboard.string(forType: .string), "new clipboard")
+    }
+
+    func testJoinedFormIsPastedBeforeTheOriginalClipboardComesBack() {
+        let harness = Harness()
+        harness.service.copyToClipboard("original clipboard")
+        harness.deliver(pasteText: " transcript")
+        harness.advance()
+        XCTAssertEqual(harness.pasted, [" transcript"])
+        harness.advance()
+        XCTAssertEqual(harness.pasteboard.string(forType: .string), "original clipboard")
+    }
+
+    func testPasteLastPastesAndRestoresWhateverWasCopied() {
+        let harness = Harness()
+        harness.service.copyToClipboard("copied since")
+        harness.service.deliverText("last transcript", decision: OutputRouting.pasteLast, targetProcessIdentifier: 42)
+        harness.advance()
+        XCTAssertEqual(harness.pasted, ["last transcript"])
+        harness.advance()
+        XCTAssertEqual(harness.pasteboard.string(forType: .string), "copied since")
     }
 
     func testClipboardChangeDuringDelayIsPreservedAndNotPasted() {

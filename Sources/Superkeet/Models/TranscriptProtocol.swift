@@ -13,6 +13,9 @@ struct TranscriptEvent: Codable, Equatable {
     var audioMS: Int?
     var trailingSilenceMS: Int?
     var decodedMS: Int?
+    /// parakeet-cli 0.1.14+: the microphone went away while recording, and `text` is what it
+    /// delivered before that.
+    var captureLost: Bool?
 
     enum CodingKeys: String, CodingKey {
         case type, text, status, message, sequence, truncated
@@ -22,6 +25,7 @@ struct TranscriptEvent: Codable, Equatable {
         case audioMS = "audio_ms"
         case trailingSilenceMS = "trailing_silence_ms"
         case decodedMS = "decoded_ms"
+        case captureLost = "capture_lost"
     }
 
     var isPartial: Bool {

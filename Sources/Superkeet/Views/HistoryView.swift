@@ -215,6 +215,10 @@ struct HistoryRowView: View {
                 Label("\(record.wordCount) words", systemImage: "textformat")
                 Label(String(format: "%.1fs", record.durationSeconds), systemImage: "clock")
                 Label(String(format: "%.0f WPM", record.wordsPerMinute), systemImage: "speedometer")
+                if let milliseconds = record.transcriptionMilliseconds {
+                    Label(String(format: "%.1fs to text", Double(milliseconds) / 1000), systemImage: "hourglass")
+                        .help("Time from the end of the recording to its transcript")
+                }
             }
             .font(.system(size: 10))
             .foregroundColor(.secondary.opacity(0.7))

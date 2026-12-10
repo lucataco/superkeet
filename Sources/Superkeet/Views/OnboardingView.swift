@@ -12,6 +12,8 @@ struct OnboardingView: View {
     @State private var accessibilityPollingTimer: Timer?
     @State private var accessibilityGranted: Bool = false
     @State private var accessibilitySettingsOpened = false
+    @State private var confirmAccessibilityReset = false
+    @ObservedObject private var grantRecovery = AccessibilityGrantRecovery.shared
 
     @State private var microphoneGranted: Bool = false
 
@@ -116,6 +118,13 @@ struct OnboardingView: View {
             microphoneGranted = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
             accessibilityGranted = hotkeyManager.checkAccessibilitySilently()
             syncAccessibilityState(accessibilityGranted)
+            grantRecovery.noteReturned(granted: accessibilityGranted)
+        }
+        .alert("Reset Accessibility access for Superkeet?", isPresented: $confirmAccessibilityReset) {
+            Button("Reset") { Task { await grantRecovery.resetAndRequestAgain() } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(AccessibilityResetCopy.confirmation)
         }
         .onChange(of: modelProvisioning.state.phase) {
             readiness = AppReadiness.current()
@@ -285,6 +294,17 @@ struct OnboardingView: View {
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
+                    }
+                }
+                if grantRecovery.offersReset {
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Text(grantRecovery.resetError ?? AccessibilityResetCopy.offer)
+                            .font(.caption)
+                            .foregroundColor(.orange)
+                        Button(AccessibilityResetCopy.buttonTitle) { confirmAccessibilityReset = true }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(grantRecovery.isResetting)
                     }
                 }
                 Text("You can skip this, but shortcuts won't work until it's granted. Recording from the menu bar still works.")
@@ -742,6 +762,7 @@ struct OnboardingView: View {
         hotkeyManager.checkAccessibility()
         SystemSettingsLinks.openAccessibility()
         accessibilitySettingsOpened = true
+        grantRecovery.noteOpenedSettings()
     }
 
     private func startAccessibilityPolling() {
@@ -752,6 +773,7 @@ struct OnboardingView: View {
                 if granted != accessibilityGranted {
                     accessibilityGranted = granted
                     syncAccessibilityState(granted)
+                    if granted { grantRecovery.noteReturned(granted: true) }
                 }
             }
         }

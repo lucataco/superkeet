@@ -46,6 +46,31 @@ final class TranscriptTextProcessorTests: XCTestCase {
         XCTAssertEqual(TranscriptTextProcessor.applySpokenCommands("Choose 橙色. Replace 橙色 with 黄色."), "Choose 黄色.")
     }
 
+    func testSpokenFormattingIsOptInAndRunsAfterTheOtherSteps() {
+        let raw = "Um, dear team. New line. Thanks for the off middleware."
+        let rules = [PhraseReplacement(phrase: "off middleware", replacement: "auth middleware")]
+        XCTAssertEqual(
+            TranscriptTextProcessor.process(raw, removeFillers: true, replacements: rules, bundleID: "", spokenCommands: false),
+            "dear team. New line. Thanks for the auth middleware."
+        )
+        XCTAssertEqual(
+            TranscriptTextProcessor.process(
+                raw, removeFillers: true, replacements: rules, bundleID: "", spokenCommands: false, spokenFormatting: true
+            ),
+            "dear team.\nThanks for the auth middleware."
+        )
+    }
+
+    func testHistoryKeepsHowLongTheTranscriptTookAndReadsRecordsWithoutIt() throws {
+        let timed = TranscriptionRecord(
+            text: "hello", durationSeconds: 2, activeAppName: "Editor", activeAppBundleId: "editor", transcriptionMilliseconds: 420
+        )
+        let roundTrip = try JSONDecoder().decode(TranscriptionRecord.self, from: JSONEncoder().encode(timed))
+        XCTAssertEqual(roundTrip.transcriptionMilliseconds, 420)
+        let legacy = try JSONDecoder().decode(TranscriptionRecord.self, from: Data(#"{"text":"old"}"#.utf8))
+        XCTAssertNil(legacy.transcriptionMilliseconds)
+    }
+
     func testLegacyHistoryDecodesWithoutRecoveryFields() throws {
         let record = TranscriptionRecord(text: "original", durationSeconds: 2, activeAppName: "Editor", activeAppBundleId: "editor")
         let bytes = try JSONEncoder().encode(record)
@@ -111,5 +136,35 @@ final class TranscriptTextProcessorTests: XCTestCase {
             TranscriptTextProcessor.process("um smiley", removeFillers: true, replacements: [smiley], bundleID: "", spokenCommands: false),
             "🙂"
         )
+    }
+
+    /// What the engine wrote for speech in other languages (parakeet-cli 0.1.14, synthetic voices).
+    private static let otherLanguages = [
+        "¿Puedes enviarme el informe antes de las cinco de la tarde?",
+        "Demain matin, j'ai une réunion avec l'équipe commerciale.",
+        "Ich komme um 3 Uhr, um das Budget noch einmal zu besprechen.",
+        "Non dimenticare di comprare pane, latte e un po' di formaggio per la cena.",
+        "Não se esqueça de comprar pão, leite e um pouco de queijo para o jantar.",
+        "Поезд в Москву отправится с опозданием на двадцать минут."
+    ]
+
+    func testOtherLanguagesPassThroughTheEnglishCommandsUntouched() {
+        for raw in Self.otherLanguages {
+            XCTAssertEqual(
+                TranscriptTextProcessor.process(
+                    raw, removeFillers: false, replacements: [], bundleID: "",
+                    spokenCommands: true, spokenFormatting: true
+                ),
+                raw
+            )
+        }
+    }
+
+    /// Why the filler setting is described as English-only: "um" is a preposition in German and
+    /// an article in Portuguese, and the cleaner cannot tell.
+    func testFillerRemovalTakesWordsOutOfGermanAndPortuguese() {
+        XCTAssertEqual(FillerWordCleaner.clean(Self.otherLanguages[2]), "Ich komme 3 Uhr, das Budget noch einmal zu besprechen.")
+        XCTAssertEqual(FillerWordCleaner.clean(Self.otherLanguages[4]), "Não se esqueça de comprar pão, leite e pouco de queijo para o jantar.")
+        XCTAssertEqual(FillerWordCleaner.clean(Self.otherLanguages[0]), Self.otherLanguages[0])
     }
 }
