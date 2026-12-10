@@ -30,6 +30,25 @@ final class UsageStatsStoreTests: XCTestCase {
         XCTAssertEqual(store.totalSeconds, 30, accuracy: 0.001)
     }
 
+    func testAverageWaitForTextCountsOnlyTimedRecordings() {
+        let (dir, store) = makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        XCTAssertNil(store.averageTranscriptionSeconds)
+        store.record(wordCount: 10, durationSeconds: 30)
+        XCTAssertNil(store.averageTranscriptionSeconds, "an untimed recording is not a zero-second wait")
+        store.record(wordCount: 10, durationSeconds: 30, transcriptionMilliseconds: 300)
+        store.record(wordCount: 10, durationSeconds: 30, transcriptionMilliseconds: 500)
+        XCTAssertEqual(store.averageTranscriptionSeconds ?? 0, 0.4, accuracy: 0.0001)
+        XCTAssertEqual(store.totalSessions, 3)
+    }
+
+    func testStatsSavedBeforeTimingStillLoad() throws {
+        let data = Data(#"{"2026-01-02":{"words":5,"seconds":3,"sessions":1}}"#.utf8)
+        let buckets = try JSONDecoder().decode([String: UsageStatsStore.DayBucket].self, from: data)
+        XCTAssertEqual(buckets["2026-01-02"]?.timedSessions, 0)
+        XCTAssertNil(UsageStatsStore.averageTranscriptionSeconds(in: buckets))
+    }
+
     func testMultipleRecordsSameDayAggregate() {
         let (dir, store) = makeStore()
         defer { try? FileManager.default.removeItem(at: dir) }

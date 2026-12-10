@@ -47,13 +47,18 @@ final class PasteService: @unchecked Sendable {
         self.environment = environment
     }
 
+    /// `pasteText` is what goes into the document when it differs from `text`, such as a
+    /// transcript joined to the paste before it with a leading space. Whatever is left on the
+    /// clipboard afterwards is always `text`.
     func deliverText(
         _ text: String,
+        pasteText: String? = nil,
         decision: OutputRoutingDecision,
         targetProcessIdentifier: pid_t? = nil,
         onDelivered: (@Sendable (PasteDelivery) -> Void)? = nil
     ) {
         dispatchPrecondition(condition: .onQueue(.main))
+        let inserted = pasteText ?? text
         if decision.shouldAutoPaste {
             guard environment.accessibilityTrusted() else {
                 copyToClipboard(text)
@@ -65,8 +70,9 @@ final class PasteService: @unchecked Sendable {
             let savedClipboard = decision.shouldKeepClipboardAfterPaste
                 ? []
                 : snapshotClipboard()
-            let transcriptChangeCount = copyToClipboard(text, transient: !decision.shouldKeepClipboardAfterPaste)
+            let transcriptChangeCount = copyToClipboard(inserted, transient: !decision.shouldKeepClipboardAfterPaste)
             guard let targetProcessIdentifier, environment.activateTarget(targetProcessIdentifier) else {
+                leavePlainText(text, inserted: inserted, ifCurrentChangeCount: transcriptChangeCount)
                 environment.reportIssue("Automatic paste was cancelled because the original app could not be activated. Use Copy Last Transcript to recover the text.")
                 onDelivered?(.pasteFailed)
                 return
@@ -80,11 +86,13 @@ final class PasteService: @unchecked Sendable {
                 }
                 guard self.environment.accessibilityTrusted(),
                       self.environment.targetIsFrontmost(targetProcessIdentifier) else {
+                    self.leavePlainText(text, inserted: inserted, ifCurrentChangeCount: transcriptChangeCount)
                     self.environment.reportIssue("Automatic paste was cancelled because the original app is no longer ready for paste. Use Copy Last Transcript to recover the text.")
                     onDelivered?(.pasteFailed)
                     return
                 }
                 guard self.environment.sendPaste() else {
+                    self.leavePlainText(text, inserted: inserted, ifCurrentChangeCount: transcriptChangeCount)
                     self.environment.reportIssue("Automatic paste could not send the paste command. Use Copy Last Transcript to recover the text.")
                     onDelivered?(.pasteFailed)
                     return
@@ -93,6 +101,11 @@ final class PasteService: @unchecked Sendable {
                 if !decision.shouldKeepClipboardAfterPaste {
                     self.environment.schedule(Self.clipboardRestoreDelay) {
                         self.restoreClipboard(savedClipboard, ifCurrentChangeCount: transcriptChangeCount)
+                    }
+                } else if inserted != text {
+                    // Wait as long as a restore would, so a slow app has read what was pasted.
+                    self.environment.schedule(Self.clipboardRestoreDelay) {
+                        self.leavePlainText(text, inserted: inserted, ifCurrentChangeCount: transcriptChangeCount)
                     }
                 }
             }
@@ -113,6 +126,13 @@ final class PasteService: @unchecked Sendable {
             }
         }
         return pasteboard.changeCount
+    }
+
+    /// Replaces the pasted form of a transcript with the transcript itself, unless the user has
+    /// copied something else since.
+    private func leavePlainText(_ text: String, inserted: String, ifCurrentChangeCount expectedChangeCount: Int) {
+        guard inserted != text, pasteboard.changeCount == expectedChangeCount else { return }
+        copyToClipboard(text)
     }
 
     private func snapshotClipboard() -> [[NSPasteboard.PasteboardType: Data]] {

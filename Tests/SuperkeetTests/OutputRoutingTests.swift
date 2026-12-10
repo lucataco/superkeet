@@ -3,6 +3,13 @@ import XCTest
 
 final class OutputRoutingTests: XCTestCase {
 
+    func testPasteLastAlwaysPastesAndPutsTheClipboardBack() {
+        let decision = OutputRouting.pasteLast
+        XCTAssertTrue(decision.shouldAutoPaste)
+        XCTAssertFalse(decision.shouldKeepClipboardAfterPaste)
+        XCTAssertFalse(decision.shouldSaveHistory, "pasting again is not a new dictation")
+    }
+
     func testEveryTakeIsCopiedToTheClipboard() {
         for keep in [false, true] {
             for paste in [false, true] {

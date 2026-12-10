@@ -28,12 +28,132 @@ final class HotkeyDeciderTests: XCTestCase {
         )
     }
 
-    private func key(_ code: Int64, _ flags: CGEventFlags = [], down: Bool = true, repeat isRepeat: Bool = false) -> HotkeyEvent {
-        HotkeyEvent(type: down ? .keyDown : .keyUp, keyCode: code, flags: flags, isRepeat: isRepeat)
+    private var now: TimeInterval = 0
+
+    /// Events are a second apart unless a test gives a time, so every hold is long enough to count.
+    private func time(_ at: TimeInterval?) -> TimeInterval {
+        now = at ?? now + 1
+        return now
     }
 
-    private func fn(pressed: Bool) -> HotkeyEvent {
-        HotkeyEvent(type: .flagsChanged, keyCode: 63, flags: pressed ? .maskSecondaryFn : [], isRepeat: false)
+    private func key(
+        _ code: Int64, _ flags: CGEventFlags = [], down: Bool = true, repeat isRepeat: Bool = false, at: TimeInterval? = nil
+    ) -> HotkeyEvent {
+        HotkeyEvent(type: down ? .keyDown : .keyUp, keyCode: code, flags: flags, isRepeat: isRepeat, timestamp: time(at))
+    }
+
+    private func fn(pressed: Bool, at: TimeInterval? = nil) -> HotkeyEvent {
+        HotkeyEvent(type: .flagsChanged, keyCode: 63, flags: pressed ? .maskSecondaryFn : [], isRepeat: false, timestamp: time(at))
+    }
+
+    private func modifier(_ code: Int64, _ flags: CGEventFlags, at: TimeInterval) -> HotkeyEvent {
+        HotkeyEvent(type: .flagsChanged, keyCode: code, flags: flags, isRepeat: false, timestamp: time(at))
+    }
+
+    private let discardAndPassOn = HotkeyDecision(consume: false, actions: [.pushToTalkDiscard])
+
+    // MARK: - Provisional push-to-talk
+
+    func testATapOfThePushToTalkKeyIsDiscarded() {
+        var decider = HotkeyDecider()
+        XCTAssertEqual(decider.decide(fn(pressed: true, at: 10), config: config()), .consumed(.pushToTalkStart))
+        XCTAssertEqual(decider.decide(fn(pressed: false, at: 10.29), config: config()), .consumed(.pushToTalkDiscard))
+        XCTAssertFalse(decider.pttKeyDown)
+
+        XCTAssertEqual(decider.decide(fn(pressed: true, at: 20), config: config()), .consumed(.pushToTalkStart))
+        XCTAssertEqual(decider.decide(fn(pressed: false, at: 20.3), config: config()), .consumed(.pushToTalkEnd), "the window is exclusive")
+    }
+
+    func testAnotherKeyRightAfterFnMakesItAShortcutNotATake() {
+        var decider = HotkeyDecider()
+        XCTAssertEqual(decider.decide(fn(pressed: true, at: 10), config: config()), .consumed(.pushToTalkStart))
+        // fn+Left: the arrow goes to the app untouched and the take is dropped.
+        XCTAssertEqual(decider.decide(key(123, .maskSecondaryFn, at: 10.1), config: config()), discardAndPassOn)
+        XCTAssertFalse(decider.pttKeyDown)
+        XCTAssertEqual(decider.decide(key(123, .maskSecondaryFn, at: 10.15), config: config()), .passThrough, "discarded once")
+        XCTAssertEqual(decider.decide(fn(pressed: true, at: 10.2), config: config()), .passThrough, "fn is still down")
+        XCTAssertEqual(decider.decide(fn(pressed: false, at: 11), config: config()), .consumed(), "its release ends nothing")
+        XCTAssertEqual(decider.decide(fn(pressed: true, at: 12), config: config()), .consumed(.pushToTalkStart), "and fn works again")
+    }
+
+    func testAKeyPressedLaterInTheHoldDoesNotEndIt() {
+        var decider = HotkeyDecider()
+        XCTAssertEqual(decider.decide(fn(pressed: true, at: 10), config: config()), .consumed(.pushToTalkStart))
+        XCTAssertEqual(decider.decide(key(123, .maskSecondaryFn, at: 10.3), config: config()), .passThrough)
+        XCTAssertTrue(decider.pttKeyDown)
+        XCTAssertEqual(decider.decide(fn(pressed: false, at: 14), config: config()), .consumed(.pushToTalkEnd))
+    }
+
+    func testAKeyAlreadyRepeatingWhenThePressBeginsIsNotAChord() {
+        var decider = HotkeyDecider()
+        XCTAssertEqual(decider.decide(fn(pressed: true, at: 10), config: config()), .consumed(.pushToTalkStart))
+        XCTAssertEqual(decider.decide(key(0, repeat: true, at: 10.05), config: config()), .passThrough)
+        XCTAssertEqual(decider.decide(key(0, down: false, at: 10.1), config: config()), .passThrough)
+        XCTAssertTrue(decider.pttKeyDown)
+    }
+
+    func testAModifierPressedRightAfterDiscardsButOneReleasedDoesNot() {
+        var decider = HotkeyDecider()
+        _ = decider.decide(fn(pressed: true, at: 10), config: config())
+        XCTAssertEqual(decider.decide(modifier(56, [.maskSecondaryFn, .maskShift], at: 10.1), config: config()), discardAndPassOn)
+
+        var held = HotkeyDecider()
+        let cfg = config(ptt: (3, 262_144)) // ⌃F
+        XCTAssertEqual(held.decide(key(3, .maskControl, at: 20), config: cfg), .consumed(.pushToTalkStart))
+        XCTAssertEqual(held.decide(modifier(59, [], at: 20.1), config: cfg), .passThrough, "⌃ let go while F is held")
+        XCTAssertTrue(held.pttKeyDown)
+    }
+
+    func testADiscardedKeyIsSwallowedUntilItIsReleased() {
+        var decider = HotkeyDecider()
+        let cfg = config(ptt: (3, 262_144)) // ⌃F
+        XCTAssertEqual(decider.decide(key(3, .maskControl, at: 10), config: cfg), .consumed(.pushToTalkStart))
+        XCTAssertEqual(decider.decide(key(0, .maskControl, at: 10.1), config: cfg), discardAndPassOn)
+        XCTAssertEqual(decider.decide(key(3, .maskControl, repeat: true, at: 10.6), config: cfg), .consumed(), "a repeat must not start a second take")
+        XCTAssertEqual(decider.decide(key(3, .maskControl, down: false, at: 11), config: cfg), .consumed())
+        XCTAssertEqual(decider.decide(key(3, .maskControl, at: 12), config: cfg), .consumed(.pushToTalkStart))
+    }
+
+    func testCommandPushToTalkIsProvisionalToo() {
+        var decider = HotkeyDecider()
+        let cfg = config(actionsEnabled: true)
+        let hold: CGEventFlags = [.maskControl, .maskShift]
+        XCTAssertEqual(decider.decide(key(49, hold, at: 10), config: cfg), .consumed(.commandPushToTalkStart))
+        XCTAssertEqual(decider.decide(key(49, hold, down: false, at: 10.2), config: cfg), .consumed(.pushToTalkDiscard))
+        XCTAssertFalse(decider.commandPTTKeyDown)
+
+        let fnConfig = config(ptt: (3, 0), commandPTT: (63, 0), actionsEnabled: true)
+        XCTAssertEqual(decider.decide(fn(pressed: true, at: 20), config: fnConfig), .consumed(.commandPushToTalkStart))
+        XCTAssertEqual(decider.decide(key(123, .maskSecondaryFn, at: 20.1), config: fnConfig), discardAndPassOn)
+        XCTAssertEqual(decider.decide(fn(pressed: false, at: 21), config: fnConfig), .consumed())
+        XCTAssertEqual(decider.decide(fn(pressed: true, at: 22), config: fnConfig), .consumed(.commandPushToTalkStart))
+    }
+
+    func testAnExternalReleaseEndsTheHoldHoweverShort() {
+        var decider = HotkeyDecider()
+        _ = decider.decide(fn(pressed: true, at: 10), config: config())
+        XCTAssertEqual(decider.releasePushToTalk(), [.pushToTalkEnd])
+        XCTAssertEqual(decider.decide(key(123, .maskSecondaryFn, at: 10.1), config: config()), .passThrough, "no hold left to discard")
+    }
+
+    // MARK: - Paste Last
+
+    func testPasteLastFiresOncePerPressAndYieldsToAnExistingShortcut() {
+        var decider = HotkeyDecider()
+        var cfg = config()
+        cfg.pasteLastKeyCode = 9
+        cfg.pasteLastModifiers = 655_360
+        let press: CGEventFlags = [.maskAlternate, .maskShift]
+        XCTAssertEqual(decider.decide(key(9, press), config: cfg), .consumed(.pasteLast))
+        XCTAssertEqual(decider.decide(key(9, press, repeat: true), config: cfg), .consumed())
+        XCTAssertEqual(decider.decide(key(9, press, down: false), config: cfg), .passThrough)
+        XCTAssertEqual(decider.decide(key(9, .maskCommand), config: cfg), .passThrough, "⌘V is still paste")
+        XCTAssertEqual(decider.decide(key(9, press), config: config()), .passThrough, "unset by default in a bare config")
+
+        var clash = config(toggle: (9, 655_360))
+        clash.pasteLastKeyCode = 9
+        clash.pasteLastModifiers = 655_360
+        XCTAssertEqual(decider.decide(key(9, press), config: clash), .consumed(.toggle))
     }
 
     func testToggleShortcutIsConsumedAndFiresOncePerPress() {

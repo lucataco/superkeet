@@ -22,6 +22,9 @@ final class HotkeyManager: ObservableObject, @unchecked Sendable {
     var onToggleHotkeyPressed: (() -> Void)?
     var onPushToTalkStarted: (() -> Void)?
     var onPushToTalkEnded: (() -> Void)?
+    /// A push-to-talk press, for dictation or a command, that turned out not to be one.
+    var onPushToTalkDiscarded: (() -> Void)?
+    var onPasteLastHotkeyPressed: (() -> Void)?
     var onCommandHotkeyPressed: (() -> Void)?
     var onCommandPushToTalkStarted: (() -> Void)?
     var onCommandPushToTalkEnded: (() -> Void)?
@@ -298,7 +301,9 @@ final class HotkeyManager: ObservableObject, @unchecked Sendable {
             actionsEnabled: settings.actionsEnabled,
             isRecording: settings.isRecording || listeningSessionActive.withLock { $0 },
             isActionSessionActive: settings.isActionSessionActive,
-            captureActive: hotkeyCaptureCount > 0
+            captureActive: hotkeyCaptureCount > 0,
+            pasteLastKeyCode: settings.pasteLastHotkeyKeyCode,
+            pasteLastModifiers: settings.pasteLastHotkeyModifierFlags
         )
     }
 
@@ -321,6 +326,8 @@ final class HotkeyManager: ObservableObject, @unchecked Sendable {
                 MainActor.assumeIsolated { actions.forEach { self?.perform($0) } }
             }
         }
+        // A key that reaches another app may have moved its insertion point.
+        if !decision.consume, event.type == .keyDown { UserInputActivity.shared.noteInput() }
         return decision.consume
     }
 
@@ -371,6 +378,12 @@ final class HotkeyManager: ObservableObject, @unchecked Sendable {
         case .pushToTalkEnd:
             hotkeyLog.info("PTT key released — stopping recording")
             onPushToTalkEnded?()
+        case .pushToTalkDiscard:
+            hotkeyLog.info("PTT press was a tap or part of another shortcut — discarding")
+            onPushToTalkDiscarded?()
+        case .pasteLast:
+            hotkeyLog.info("Paste Last hotkey pressed")
+            onPasteLastHotkeyPressed?()
         case .command:
             hotkeyLog.info("Command hotkey pressed")
             onCommandHotkeyPressed?()
@@ -449,7 +462,8 @@ private func hotkeyCallback(
     }
 
     let keyboard = HotkeyEvent(type: event.type, keyCode: event.getIntegerValueField(.keyboardEventKeycode),
-                               flags: event.flags, isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0)
+                               flags: event.flags, isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0,
+                               timestamp: ProcessInfo.processInfo.systemUptime)
     return manager.handleTapEvent(keyboard) ? nil : Unmanaged.passUnretained(event)
 }
 

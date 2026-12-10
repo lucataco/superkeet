@@ -8,7 +8,12 @@ private let parakeetLog = Logger(subsystem: "com.superkeet.app", category: "Para
 
 final class ParakeetService: ObservableObject, @unchecked Sendable {
     static let shared = ParakeetService()
-    private static let startupPollIntervalNanoseconds: UInt64 = 100_000_000
+    /// How long to wait before asking a starting engine again whether it is up. An engine that
+    /// opens its socket before loading the model (parakeet-cli 0.1.14+) answers within tens of
+    /// milliseconds, and a take is waiting on that answer, so the first second is polled closely.
+    static func startupPollInterval(elapsed: Duration) -> Duration {
+        elapsed < .seconds(1) ? .milliseconds(20) : .milliseconds(100)
+    }
     private static let startupTimeoutNanoseconds: UInt64 = 20_000_000_000
 
     @Published var daemonState: DaemonState = .stopped {
@@ -28,6 +33,8 @@ final class ParakeetService: ObservableObject, @unchecked Sendable {
     @Published var lastDiagnosticsSummary: String?
     @Published var startupStatusDetail: String?
     @Published private(set) var daemonProtocolVersion: Int?
+    /// Whether the running engine takes a vocabulary with `start` (parakeet-cli 0.1.14+).
+    @Published private(set) var engineFavoursVocabulary = false
     @Published private(set) var lastOutcome: TranscriptOutcomeEvent?
     /// The one recording in progress, if any. Main-thread only.
     @Published private(set) var take: Take?
@@ -57,6 +64,12 @@ final class ParakeetService: ObservableObject, @unchecked Sendable {
     private var recordingStartTime: Date?
     private var activeAppAtRecordingStart: (name: String, bundleId: String, processIdentifier: pid_t?)?
     private var recordingDuration: TimeInterval = 0
+    /// When the current take was asked for, for measuring how long the microphone took to open.
+    private var takeRequestedAt: ContinuousClock.Instant?
+    /// When the user ended the current take, for measuring how long its transcript took.
+    private var stopRequestedAt: ContinuousClock.Instant?
+    /// The last automatic paste, which the next dictation may continue. Main-thread only.
+    private var continuation = DictationContinuation()
     private var completionTimeout: DispatchWorkItem?
     static let maxRecordingDuration: TimeInterval = 15 * 60
     private var maxDurationStop: DispatchWorkItem?
@@ -567,6 +580,7 @@ final class ParakeetService: ObservableObject, @unchecked Sendable {
         guard take == nil else { return nil }
         let requested = Take(kind: kind, trigger: trigger)
         take = requested
+        takeRequestedAt = .now
         return requested
     }
 
@@ -598,10 +612,15 @@ final class ParakeetService: ObservableObject, @unchecked Sendable {
         }
         recordingStartTime = Date()
         recordingDuration = 0
+        stopRequestedAt = nil
         sessionStatus = "Starting recording…"
 
         let wantsInterim = isCommand && daemonStreamsInterimText && speculation.wantsInterimTranscripts()
-        let response = await sendSocketCommandAsync("start", sessionID: sessionID, partials: wantsInterim)
+        // An older engine refuses a command longer than 4 KB, so it is never sent the list.
+        let vocabulary = engineFavoursVocabulary ? VocabularyCorrector.engineTerms(from: VocabularyStore.shared.entries) : []
+        let response = await sendSocketCommandAsync(
+            "start", sessionID: sessionID, partials: wantsInterim, vocabulary: vocabulary
+        )
         guard take?.id == id, take?.phase == .starting else { return .superseded }
         let reply = EngineReply(decoding: response)
         guard let reply, reply.isOK, reply.state == "recording", reply.sessionID == sessionID else {
@@ -616,6 +635,11 @@ final class ParakeetService: ObservableObject, @unchecked Sendable {
         }
 
         take?.advance(to: .recording)
+        if let takeRequestedAt {
+            // What is said in this gap is not recorded, so it is worth being able to see.
+            let gap = Int((ContinuousClock.now - takeRequestedAt) / .milliseconds(1))
+            parakeetLog.info("Recording started \(gap, privacy: .public) ms after it was asked for")
+        }
         daemonState = .recording
         sessionStatus = "Recording…"
         settings.isRecording = true
@@ -649,6 +673,7 @@ final class ParakeetService: ObservableObject, @unchecked Sendable {
         guard daemonState == .recording, let sessionID = liveSessionID else { return }
         take?.advance(to: .transcribing)
         recordingDuration = recordingStartTime.map { Date().timeIntervalSince($0) } ?? 0
+        stopRequestedAt = .now
         daemonState = .transcribing
         sessionStatus = "Transcribing…"
         settings.isRecording = false
@@ -763,6 +788,8 @@ final class ParakeetService: ObservableObject, @unchecked Sendable {
         /// parakeet-cli 0.1.10+: keep the microphone open after `stop` and give what is heard
         /// until the next `start` to that session. Older engines ignore it.
         var keep_warm: Bool?
+        /// parakeet-cli 0.1.14+: words for `start` to favour while decoding this session.
+        var vocabulary: [String]?
     }
 
     private struct SocketCommandResult: Sendable {
@@ -779,7 +806,10 @@ final class ParakeetService: ObservableObject, @unchecked Sendable {
         }
     }
 
-    private func sendSocketCommandAsync(_ command: String, sessionID: String? = nil, partials: Bool = false, keepWarm: Bool = false) async -> String? {
+    private func sendSocketCommandAsync(
+        _ command: String, sessionID: String? = nil, partials: Bool = false, keepWarm: Bool = false,
+        vocabulary: [String] = []
+    ) async -> String? {
         let socketPath = settings.socketPath
         let result = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -790,7 +820,8 @@ final class ParakeetService: ObservableObject, @unchecked Sendable {
                     timeout: timeout,
                     sessionID: sessionID,
                     partials: partials,
-                    keepWarm: keepWarm
+                    keepWarm: keepWarm,
+                    vocabulary: vocabulary
                 )
                 continuation.resume(returning: result)
             }
@@ -807,7 +838,8 @@ final class ParakeetService: ObservableObject, @unchecked Sendable {
         timeout requestedTimeout: timeval,
         sessionID: String? = nil,
         partials: Bool = false,
-        keepWarm: Bool = false
+        keepWarm: Bool = false,
+        vocabulary: [String] = []
     ) -> SocketCommandResult {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
@@ -845,7 +877,8 @@ final class ParakeetService: ObservableObject, @unchecked Sendable {
         }
 
         let request = SocketCommand(
-            command: command, session_id: sessionID, partials: partials ? true : nil, keep_warm: keepWarm ? true : nil
+            command: command, session_id: sessionID, partials: partials ? true : nil, keep_warm: keepWarm ? true : nil,
+            vocabulary: vocabulary.isEmpty ? nil : vocabulary
         )
         guard let jsonData = try? JSONEncoder().encode(request),
               var json = String(data: jsonData, encoding: .utf8) else {
@@ -854,9 +887,17 @@ final class ParakeetService: ObservableObject, @unchecked Sendable {
         }
         json.append("\n")
 
+        // A start command with a vocabulary can exceed the socket's send buffer, so one `send`
+        // may take only part of it.
         let sentAllBytes = json.withCString { cstr in
             let byteCount = strlen(cstr)
-            return send(fd, cstr, byteCount, 0) == byteCount
+            var sent = 0
+            while sent < byteCount {
+                let count = send(fd, cstr + sent, byteCount - sent, 0)
+                guard count > 0 else { return false }
+                sent += count
+            }
+            return true
         }
 
         guard sentAllBytes else {
@@ -972,13 +1013,16 @@ final class ParakeetService: ObservableObject, @unchecked Sendable {
         let raw = event.text ?? ""
         let delivery = CommandTranscriptDelivery.decide(
             event: event, commandMode: take?.kind == .command,
-            replacements: PhraseReplacementStore.shared.rules, bundleID: activeAppAtRecordingStart?.bundleId ?? ""
+            replacements: PhraseReplacementStore.shared.rules, bundleID: activeAppAtRecordingStart?.bundleId ?? "",
+            vocabulary: VocabularyStore.shared.entries
         )
         switch delivery {
         case .command(let corrected):
             lastRawTranscription = raw
             lastTranscription = corrected
             canUndoTextChanges = false
+            // A command may type or move focus without the user touching a key.
+            continuation.clear()
             let handoff = speculation.takeHandoff(sessionID: event.sessionID)
             AgentSessionController.shared.handleCommand(corrected, handoff: handoff)
             sessionStatus = "Working on it…"
@@ -1003,15 +1047,28 @@ final class ParakeetService: ObservableObject, @unchecked Sendable {
         case .dictation: break
         }
         let partial = event.isPartial && !raw.isEmpty
-        let processedText = raw.isEmpty ? "" : processTranscription(raw, isPartial: partial)
+        let microphoneLost = event.captureLost == true
+        let transcriptionMilliseconds = stopRequestedAt.map { Int((ContinuousClock.now - $0) / .milliseconds(1)) }
+        if let transcriptionMilliseconds {
+            parakeetLog.info("Take transcribed: \(self.recordingDuration, format: .fixed(precision: 1), privacy: .public) s of audio, \(transcriptionMilliseconds, privacy: .public) ms from stop to text")
+        }
+        let processedText = raw.isEmpty
+            ? ""
+            : processTranscription(
+                raw, isPartial: partial, microphoneLost: microphoneLost, transcriptionMilliseconds: transcriptionMilliseconds
+            )
         if partial {
             parakeetLog.warning("Partial transcript: \(event.failedSegments ?? 0, privacy: .public) failed segments, \(event.droppedSamples ?? 0, privacy: .public) dropped samples, engine message: \(event.message ?? "none", privacy: .private)")
         } else if event.status == "error" || (event.isPartial && raw.isEmpty) {
-            return failSession(event.message ?? "Transcription failed.")
+            return failSession(
+                microphoneLost ? TakeCompletionNotice.microphoneLostWithNothingHeard : event.message ?? "Transcription failed."
+            )
         } else if raw.isEmpty {
             publishOutcome(.noSpeech)
         }
-        let notice = TakeCompletionNotice.resolve(isPartial: partial, processedText: processedText)
+        let notice = TakeCompletionNotice.resolve(
+            isPartial: partial, processedText: processedText, microphoneLost: microphoneLost
+        )
         sessionStatus = notice.statusText
         if let detail = notice.settingsDetail { lastUserFacingError = detail }
         finishSession()
@@ -1023,12 +1080,16 @@ final class ParakeetService: ObservableObject, @unchecked Sendable {
     }
 
     @MainActor
-    private func processTranscription(_ text: String, isPartial: Bool) -> String {
+    private func processTranscription(
+        _ text: String, isPartial: Bool, microphoneLost: Bool, transcriptionMilliseconds: Int?
+    ) -> String {
         let appInfo = activeAppAtRecordingStart ?? (name: "Unknown", bundleId: "", processIdentifier: nil)
         let processedText = TranscriptTextProcessor.process(
             text, removeFillers: settings.fillerWordRemovalEnabled,
             replacements: PhraseReplacementStore.shared.rules, bundleID: appInfo.bundleId,
-            spokenCommands: settings.spokenCorrectionsEnabled
+            spokenCommands: settings.spokenCorrectionsEnabled,
+            spokenFormatting: settings.spokenFormattingEnabled,
+            vocabulary: VocabularyStore.shared.entries
         )
         lastRawTranscription = text
         lastTranscription = processedText
@@ -1042,10 +1103,13 @@ final class ParakeetService: ObservableObject, @unchecked Sendable {
             activeAppName: appInfo.name,
             activeAppBundleId: appInfo.bundleId,
             rawText: text,
-            isPartial: isPartial
+            isPartial: isPartial,
+            transcriptionMilliseconds: transcriptionMilliseconds
         )
 
-        UsageStatsStore.shared.record(wordCount: record.wordCount, durationSeconds: duration)
+        UsageStatsStore.shared.record(
+            wordCount: record.wordCount, durationSeconds: duration, transcriptionMilliseconds: transcriptionMilliseconds
+        )
 
         let outputDecision = OutputRouting.decision(
             keepOnClipboardAfterPaste: settings.clipboardCopyEnabled,
@@ -1058,28 +1122,70 @@ final class ParakeetService: ObservableObject, @unchecked Sendable {
         }
 
         if outputDecision.shouldCopyToClipboard && !processedText.isEmpty {
+            let target = appInfo.processIdentifier
+            let pasteText = outputDecision.shouldAutoPaste && settings.continueDictationEnabled
+                ? continuation.joined(processedText, processIdentifier: target, inputRevision: UserInputActivity.shared.revision)
+                : processedText
             PasteService.shared.deliverText(
                 processedText,
+                pasteText: pasteText,
                 decision: outputDecision,
-                targetProcessIdentifier: appInfo.processIdentifier,
+                targetProcessIdentifier: target,
                 onDelivered: { [weak self] delivery in
+                    // Read before hopping, so a key pressed in between still counts as later input.
+                    let inputRevision = UserInputActivity.shared.revision
                     Task { @MainActor [weak self] in
-                        self?.publishOutcome(.forDictation(delivery: delivery, isPartial: isPartial))
+                        self?.noteInsertion(delivery, text: pasteText, processIdentifier: target, inputRevision: inputRevision)
+                        self?.publishOutcome(
+                            .forDictation(delivery: delivery, isPartial: isPartial, microphoneLost: microphoneLost)
+                        )
                     }
                 }
             )
         } else if processedText.isEmpty {
             publishOutcome(.noSpeech)
         } else {
-            publishOutcome(isPartial ? .partial : .done)
+            publishOutcome(microphoneLost ? .microphoneLost : isPartial ? .partial : .done)
         }
         return processedText
+    }
+
+    /// Remembers a paste that landed so the next dictation can continue it; anything else ends
+    /// the run, because the text did not go where the last one did.
+    @MainActor
+    private func noteInsertion(_ delivery: PasteDelivery, text: String, processIdentifier: pid_t?, inputRevision: UInt64) {
+        guard delivery == .pasted, let processIdentifier else {
+            continuation.clear()
+            return
+        }
+        continuation.record(text: text, processIdentifier: processIdentifier, inputRevision: inputRevision)
+    }
+
+    /// Pastes the most recent transcript into `processIdentifier` again and puts the clipboard
+    /// back as it was.
+    @MainActor
+    func pasteLastTranscription(into processIdentifier: pid_t) {
+        let text = lastTranscription
+        guard !text.isEmpty else { return }
+        PasteService.shared.deliverText(
+            text,
+            decision: OutputRouting.pasteLast,
+            targetProcessIdentifier: processIdentifier,
+            onDelivered: { [weak self] delivery in
+                let inputRevision = UserInputActivity.shared.revision
+                Task { @MainActor [weak self] in
+                    self?.noteInsertion(delivery, text: text, processIdentifier: processIdentifier, inputRevision: inputRevision)
+                    self?.sessionStatus = delivery == .pasted ? "Pasted last transcript" : "Last transcript copied"
+                }
+            }
+        )
     }
 
     @MainActor
     private func finishSession() {
         completionTimeout?.cancel()
         completionTimeout = nil
+        stopRequestedAt = nil
         endSpeculation()
         if let sessionID = liveSessionID {
             endInterimTranscripts(sessionID: sessionID)
@@ -1169,7 +1275,8 @@ final class ParakeetService: ObservableObject, @unchecked Sendable {
     }
 
     private func waitForDaemonReadiness(process: Process) async throws {
-        let deadline = ContinuousClock.now + .nanoseconds(Int64(Self.startupTimeoutNanoseconds))
+        let launched = ContinuousClock.now
+        let deadline = launched + .nanoseconds(Int64(Self.startupTimeoutNanoseconds))
 
         while ContinuousClock.now < deadline {
             if FileManager.default.fileExists(atPath: settings.socketPath) {
@@ -1192,7 +1299,7 @@ final class ParakeetService: ObservableObject, @unchecked Sendable {
                 self.startupStatusDetail = self.derivedStartupStatus()
             }
 
-            try await Task.sleep(nanoseconds: Self.startupPollIntervalNanoseconds)
+            try await Task.sleep(for: Self.startupPollInterval(elapsed: ContinuousClock.now - launched))
         }
 
         let detail = "Dictation took more than \(Self.startupTimeoutNanoseconds / 1_000_000_000) seconds to start."
@@ -1215,7 +1322,10 @@ final class ParakeetService: ObservableObject, @unchecked Sendable {
             parakeetLog.error("Engine protocol \(reply.protocolVersion ?? -1, privacy: .public) is not supported")
             throw TranscriptProtocolError.unsupportedEngine
         }
-        await MainActor.run { self.daemonProtocolVersion = version }
+        await MainActor.run {
+            self.daemonProtocolVersion = version
+            self.engineFavoursVocabulary = reply.favoursVocabulary
+        }
         parakeetLog.info("Speech engine ready with protocol \(version)")
         return true
     }

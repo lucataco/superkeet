@@ -23,4 +23,13 @@ enum OutputRouting {
             shouldKeepClipboardAfterPaste: !autoPasteEnabled || keepOnClipboardAfterPaste
         )
     }
+
+    /// Paste Last pastes whatever Paste Automatically is set to, and always puts back what was on
+    /// the clipboard: its point is to bring the transcript back after something else was copied.
+    static let pasteLast = OutputRoutingDecision(
+        shouldCopyToClipboard: true,
+        shouldAutoPaste: true,
+        shouldSaveHistory: false,
+        shouldKeepClipboardAfterPaste: false
+    )
 }

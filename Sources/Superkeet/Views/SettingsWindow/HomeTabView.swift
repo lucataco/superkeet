@@ -11,6 +11,7 @@ struct HomeTabView: View {
     @ObservedObject var parakeetService = ParakeetService.shared
     @ObservedObject var hotkeyManager = HotkeyManager.shared
     @ObservedObject var modelProvisioning = ModelProvisioning.shared
+    @ObservedObject var grantRecovery = AccessibilityGrantRecovery.shared
 
     @State private var editingHotkey: EditingHotkey?
     @State private var readiness = AppReadinessReport.placeholder
@@ -18,10 +19,12 @@ struct HomeTabView: View {
     @State private var shortcutError: String?
     @State private var showAllChecks = false
     @State private var confirmRedownload = false
+    @State private var confirmAccessibilityReset = false
 
     enum EditingHotkey {
         case toggle
         case pushToTalk
+        case pasteLast
         case command
         case commandPushToTalk
     }
@@ -107,6 +110,12 @@ struct HomeTabView: View {
         } message: {
             Text("This replaces the installed model with a fresh ~670 MB download. Only needed if transcription is failing with a corrupt-model error.")
         }
+        .alert("Reset Accessibility access for Superkeet?", isPresented: $confirmAccessibilityReset) {
+            Button("Reset") { Task { await grantRecovery.resetAndRequestAgain() } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(AccessibilityResetCopy.confirmation)
+        }
     }
 
     private var checks: [SetupCheck] {
@@ -149,7 +158,10 @@ struct HomeTabView: View {
                 detail: accessibilityDetail,
                 isComplete: !readiness.issues.contains(.accessibility),
                 buttonTitle: readiness.issues.contains(.accessibility) ? "Open Settings" : nil,
-                action: { openAccessibilitySettings() }
+                action: { openAccessibilitySettings() },
+                secondaryButtonTitle: readiness.issues.contains(.accessibility) && grantRecovery.offersReset
+                    ? AccessibilityResetCopy.buttonTitle : nil,
+                secondaryAction: { confirmAccessibilityReset = true }
             )
         ]
     }
@@ -231,6 +243,25 @@ struct HomeTabView: View {
             )
         }
 
+        HotkeyRow(
+            title: "Paste Last Transcript",
+            description: "Paste your most recent transcript again, wherever the cursor is",
+            displayName: settings.pasteLastHotkeyDisplayName,
+            isEditing: editingHotkey == .pasteLast,
+            onClickBadge: {
+                editingHotkey = editingHotkey == .pasteLast ? nil : .pasteLast
+            }
+        )
+
+        if editingHotkey == .pasteLast {
+            InteractiveHotkeyRecorder(
+                onRecord: { keyCode, modifiers, _ in
+                    assignPasteLastHotkey(keyCode: keyCode, modifiers: modifiers)
+                },
+                onCancel: { editingHotkey = nil }
+            )
+        }
+
         if settings.actionsEnabled {
             HotkeyRow(
                 title: "Run an Action",
@@ -287,7 +318,9 @@ struct HomeTabView: View {
                 detail: item.detail,
                 isComplete: item.isComplete,
                 buttonTitle: item.buttonTitle,
-                action: item.action
+                action: item.action,
+                secondaryButtonTitle: item.secondaryButtonTitle,
+                secondaryAction: item.secondaryAction
             )
         }
     }
@@ -379,6 +412,10 @@ struct HomeTabView: View {
     }
 
     private var accessibilityDetail: String {
+        if readiness.issues.contains(.accessibility) {
+            if let error = grantRecovery.resetError { return error }
+            if grantRecovery.offersReset { return AccessibilityResetCopy.offer }
+        }
         if settings.autoPasteEnabled {
             return "Needed for global shortcuts and \(selectedOutputModeName)."
         }
@@ -450,6 +487,7 @@ struct HomeTabView: View {
 
     private func refreshReadiness() {
         readiness = SetupRefresh.run()
+        grantRecovery.noteReturned(granted: !readiness.issues.contains(.accessibility))
     }
 
     private func assignToggleHotkey(keyCode: Int, modifiers: Int) {
@@ -466,6 +504,20 @@ struct HomeTabView: View {
 
         settings.pttHotkeyKeyCode = keyCode
         settings.pttHotkeyModifierFlags = modifiers
+        shortcutError = nil
+        editingHotkey = nil
+    }
+
+    private func assignPasteLastHotkey(keyCode: Int, modifiers: Int) {
+        guard keyCode != HotkeyConfig.fnKeyCode else {
+            shortcutError = "Paste Last needs a key combination, such as ⌥⇧V. The fn key on its own only works for the recording shortcuts."
+            editingHotkey = nil
+            return
+        }
+        guard validateShortcut(keyCode: keyCode, modifiers: modifiers, excluding: .pasteLast) else { return }
+
+        settings.pasteLastHotkeyKeyCode = keyCode
+        settings.pasteLastHotkeyModifierFlags = modifiers
         shortcutError = nil
         editingHotkey = nil
     }
@@ -491,6 +543,7 @@ struct HomeTabView: View {
     private enum HotkeySlot {
         case toggle
         case pushToTalk
+        case pasteLast
         case command
         case commandPushToTalk
     }
@@ -502,6 +555,9 @@ struct HomeTabView: View {
         }
         if slot != .pushToTalk {
             shortcuts.append((settings.pttHotkeyKeyCode, settings.pttHotkeyModifierFlags))
+        }
+        if slot != .pasteLast {
+            shortcuts.append((settings.pasteLastHotkeyKeyCode, settings.pasteLastHotkeyModifierFlags))
         }
         if settings.actionsEnabled, slot != .command {
             shortcuts.append((settings.commandHotkeyKeyCode, settings.commandHotkeyModifierFlags))
@@ -572,6 +628,7 @@ struct HomeTabView: View {
     private func openAccessibilitySettings() {
         _ = hotkeyManager.checkAccessibility()
         SystemSettingsLinks.openAccessibility()
+        grantRecovery.noteOpenedSettings()
         let granted = hotkeyManager.checkAccessibilitySilently()
         hotkeyManager.accessibilityGranted = granted
         if granted {
@@ -614,6 +671,8 @@ private struct SetupRow: View {
     let isComplete: Bool
     var buttonTitle: String?
     var action: () -> Void = {}
+    var secondaryButtonTitle: String?
+    var secondaryAction: () -> Void = {}
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
@@ -632,6 +691,11 @@ private struct SetupRow: View {
 
             Spacer()
 
+            if let secondaryButtonTitle {
+                Button(secondaryButtonTitle, action: secondaryAction)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
             if let buttonTitle {
                 Button(buttonTitle, action: action)
                     .buttonStyle(.bordered)
@@ -648,6 +712,8 @@ private struct SetupCheck: Identifiable {
     let isComplete: Bool
     var buttonTitle: String?
     var action: () -> Void = {}
+    var secondaryButtonTitle: String?
+    var secondaryAction: () -> Void = {}
 }
 
 private struct ReadyRow: View {

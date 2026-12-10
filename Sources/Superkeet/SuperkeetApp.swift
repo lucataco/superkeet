@@ -60,6 +60,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.menuBarManager.stopPushToTalk()
             }
         }
+        hotkeyManager.onPushToTalkDiscarded = { [weak self] in
+            DispatchQueue.main.async {
+                appLog.info("PTT discard callback fired — dropping the take")
+                self?.menuBarManager.discardPushToTalk()
+            }
+        }
+        hotkeyManager.onPasteLastHotkeyPressed = { [weak self] in
+            DispatchQueue.main.async {
+                appLog.info("Paste Last callback fired")
+                self?.menuBarManager.pasteLastTranscript()
+            }
+        }
         hotkeyManager.onCommandHotkeyPressed = { [weak self] in
             DispatchQueue.main.async {
                 appLog.info("Command hotkey callback fired")
@@ -119,6 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { await SpeculativeLaunchCoordinator.shared.prepare() }
         Task { await MCPClientManager.shared.connectEnabledServersIfNeeded() }
         InputDeviceObserver.shared.start()
+        UserInputActivity.shared.startObservingClicks()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
             MicrophoneTapHub.shared.prewarm()
         }

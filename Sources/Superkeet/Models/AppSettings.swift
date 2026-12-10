@@ -19,6 +19,14 @@ final class AppSettings: ObservableObject, @unchecked Sendable {
     @AppStorage("commandPTTHotkeyKeyCode") var commandPTTHotkeyKeyCode: Int = 49
     @AppStorage("commandPTTHotkeyModifierFlags") var commandPTTHotkeyModifierFlags: Int = 393216
 
+    /// Pastes the most recent transcript again; ⌥⇧V by default (option 0x80000 + shift 0x20000).
+    @AppStorage("pasteLastHotkeyKeyCode") var pasteLastHotkeyKeyCode: Int = 9
+    @AppStorage("pasteLastHotkeyModifierFlags") var pasteLastHotkeyModifierFlags: Int = 655360
+
+    var pasteLastHotkeyDisplayName: String {
+        displayNameForHotkey(keyCode: pasteLastHotkeyKeyCode, modifierFlags: pasteLastHotkeyModifierFlags)
+    }
+
     var toggleHotkeyDisplayName: String {
         displayNameForHotkey(keyCode: toggleHotkeyKeyCode, modifierFlags: toggleHotkeyModifierFlags)
     }
@@ -67,6 +75,10 @@ final class AppSettings: ObservableObject, @unchecked Sendable {
     @AppStorage("saveHistoryEnabled") var saveHistoryEnabled: Bool = false
     @AppStorage("fillerWordRemovalEnabled") var fillerWordRemovalEnabled: Bool = false
     @AppStorage("spokenCorrectionsEnabled") var spokenCorrectionsEnabled: Bool = false
+    @AppStorage("spokenFormattingEnabled") var spokenFormattingEnabled: Bool = false
+    /// With auto-paste on, join a dictation to the one pasted just before it when nothing was
+    /// typed or clicked in between.
+    @AppStorage("continueDictationEnabled") var continueDictationEnabled: Bool = true
 
     @AppStorage("actionsEnabled") var actionsEnabled: Bool = false
     @AppStorage("actionApprovalPolicy") var actionApprovalPolicy: ActionApprovalPolicy = .readOnlyAuto

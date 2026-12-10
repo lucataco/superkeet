@@ -25,7 +25,12 @@ This repo is still in active development. The app now favors a simpler setup-fir
 - Searchable local history
 - Output controls for clipboard, auto-paste, and local history retention
 - Visible transcription completion, partial-result warnings, and last/original transcript recovery
+- A **Vocabulary** of names and terms to spell your way, with “sounds like” spellings for what the model writes instead
 - App-scoped phrase replacements and opt-in spoken correction commands with undo
+- Opt-in spoken formatting: “new line”, “new paragraph”, “open quote” … “close quote”
+- **Paste Last Transcript** (⌥⇧V): pastes your most recent transcript again and puts your clipboard back
+- Forgiving push-to-talk: a tap, or fn used as part of another shortcut such as fn+arrow, is ignored without a sound
+- With auto-paste on, back-to-back dictations are joined with a space
 - Setup diagnostics for microphone access, engine presence, runtime directory, and daemon state
 - Optional **Actions Mode** that turns a spoken command into tool calls on local MCP servers, planned on-device and approved by you, or auto-approved if you choose
 - **Instant app launch** in Actions Mode: “let's open Chrome and…” opens Chrome while you are still speaking, spotting the app name in the engine's own interim text (parakeet-cli 0.1.7) or, on older engines, Apple's on-device recogniser
@@ -59,7 +64,7 @@ cd superkeet
 open ~/Applications/Superkeet.app
 ```
 
-`install.sh` builds the app, bundles `parakeet` into `Superkeet.app`, signs the bundle locally, and installs it into `~/Applications` (set `INSTALL_DIR=/Applications` to install system-wide). It requires a protocol-1 or protocol-2 engine (v0.1.6 or later; v0.1.7 adds the interim text used by instant app launch, v0.1.8 keeps the last word of a short take, v0.1.9 streams interim text every 0.5 s, v0.1.10 keeps the microphone warm between takes and exits when the app does, v0.1.11 starts faster and uses less memory, v0.1.12 reports measured silence so a listening take ends on a real pause, v0.1.13 reports a pause as it starts so the last step of a command runs sooner). If no local engine is found, it clones the pinned tag into `.build/parakeet-cli-v0.1.13` and builds it with Cargo. Source installs therefore require `git` and Rust/Cargo. To use an existing engine checkout, set `PARAKEET_SOURCE_DIR=/path/to/parakeet-cli`.
+`install.sh` builds the app, bundles `parakeet` into `Superkeet.app`, signs the bundle locally, and installs it into `~/Applications` (set `INSTALL_DIR=/Applications` to install system-wide). It requires a protocol-1 or protocol-2 engine (v0.1.6 or later; v0.1.7 adds the interim text used by instant app launch, v0.1.8 keeps the last word of a short take, v0.1.9 streams interim text every 0.5 s, v0.1.10 keeps the microphone warm between takes and exits when the app does, v0.1.11 starts faster and uses less memory, v0.1.12 reports measured silence so a listening take ends on a real pause, v0.1.13 reports a pause as it starts so the last step of a command runs sooner, v0.1.14 favours your vocabulary while it listens, starts recording before the model has loaded and says when the microphone went away). If no local engine is found, it clones the pinned tag into `.build/parakeet-cli-v0.1.14` and builds it with Cargo. Source installs therefore require `git` and Rust/Cargo. To use an existing engine checkout, set `PARAKEET_SOURCE_DIR=/path/to/parakeet-cli`.
 
 By default, local installs are ad-hoc signed. To keep the same macOS privacy identity across local installs, pass a Developer ID identity:
 
@@ -111,7 +116,7 @@ If you use `swift run` during development, make sure the active developer direct
 sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
 ```
 
-`swift run` also needs a `parakeet` engine (protocol 1 or 2) because the release app bundle is not assembled. It builds `PARAKEET_SOURCE_DIR`, an adjacent Formulae/sibling checkout, or the version-specific `.build/parakeet-cli-v0.1.13` checkout using Cargo with `--locked`. Explicit binary overrides skip the build. Existing source checkouts are not reset.
+`swift run` also needs a `parakeet` engine (protocol 1 or 2) because the release app bundle is not assembled. It builds `PARAKEET_SOURCE_DIR`, an adjacent Formulae/sibling checkout, or the version-specific `.build/parakeet-cli-v0.1.14` checkout using Cargo with `--locked`. Explicit binary overrides skip the build. Existing source checkouts are not reset.
 
 If you already have a local engine, you can still point Superkeet at it directly:
 
@@ -148,6 +153,7 @@ Click the menu bar icon to:
 
 - Start or stop recording (the menu shows the shortcut beside it)
 - Run an Action or toggle **Auto-Approve Actions** when Actions Mode is enabled
+- Paste the last transcript into the app you are in
 - Copy the last transcript, copy the original, or undo text changes and copy
 - Open History
 - Open Settings
@@ -168,14 +174,22 @@ up to three commands waiting in order.
 
 ### Shortcuts
 
-Superkeet supports four configurable shortcuts:
+Superkeet supports five configurable shortcuts:
 
 - Toggle Recording (⌥Space): press once to start, press again to stop
 - Push to Talk (fn): hold to record, release to stop
+- Paste Last Transcript (⌥⇧V): paste your most recent transcript again, then
+  restore what was on the clipboard
 - Run an Action (⌥⇧Space): press once to start listening, press again to
   stop (visible when Actions Mode is enabled)
 - Hold to Run an Action (⌃⇧Space): hold while speaking a task, release to run
   it (visible when Actions Mode is enabled)
+
+A push-to-talk press only counts once it has been held for 0.3 seconds. A
+shorter tap, or another key pressed in that time (fn+arrow, fn+Delete), drops
+the recording silently and the other key works as usual. Recording starts at
+the press, so nothing you say is lost; the start sound and overlay follow once
+the hold counts.
 
 Shortcut configuration lives in `Settings > General`. Escape cancels a recording
 or an in-flight action and clears queued commands. Shortcuts are handled on a
@@ -193,9 +207,10 @@ cannot run it):
   - recording feedback: overlay style and sound cues
   - engine diagnostics
 - Output & Privacy
-  - filler-word removal and spoken corrections
-  - auto-paste (every transcript is always copied to the clipboard)
-  - local history and usage-stat retention
+  - filler-word removal, spoken corrections and spoken formatting
+  - auto-paste (every transcript is always copied to the clipboard) and joining
+    consecutive dictations
+  - local history and usage-stat retention, with the average wait for text
 - Actions
   - Actions Mode enablement and on-device model availability
   - MCP server management (add, edit, test, reconnect)
@@ -203,6 +218,7 @@ cannot run it):
   - which model reads loosely worded commands, and the compact pill
 - Advanced
   - audio device selection (the engine restarts automatically on change)
+  - vocabulary (names and terms, with “sounds like” spellings)
   - app-scoped phrase replacements
   - model directory override
   - idle engine shutdown
@@ -228,6 +244,34 @@ it is on you can choose whether the transcript stays on the clipboard afterwards
 or your previous clipboard is restored. History is opt-in and remains local to
 the Mac.
 
+### Vocabulary
+
+`Settings > Advanced > Vocabulary` holds names and terms the model spells by
+ear. Each entry is the spelling you want plus optional "sounds like" spellings,
+separated by commas: `kubectl` with `cube control, cube CTL`.
+
+- A "sounds like" spelling in a transcript is replaced by its term.
+- A term of four or more letters is corrected when the transcript has it in
+  another letter case or split up (`super keet` becomes `Superkeet`). Shorter
+  terms change only through their "sounds like" spellings.
+- The first 256 terms are also sent to the speech engine, which favours them
+  while it listens. This needs parakeet-cli 0.1.14 or later, which is the
+  bundled engine; the section's footer says whether the engine in use does it.
+
+A term is written wherever the model hears it. A name that is also an everyday
+word, or is made of everyday words (`Linear`, `BlackHole`), is written when you
+say those words too.
+
+### Other languages
+
+The speech model picks the language of each recording itself; there is no
+setting. Spanish, Portuguese, German, Italian, Dutch, Polish and Russian
+sentences from synthetic voices transcribed with few errors in testing; Swedish
+was poor, and short French sentences sometimes came back empty or in another
+language. Filler removal, spoken corrections, spoken formatting and Actions
+Mode understand English only. Turn **Remove Filler Words** off for German or
+Portuguese, where "um" is a word.
+
 ## Runtime paths
 
 | What | Where |
@@ -235,6 +279,7 @@ the Mac.
 | App settings | `UserDefaults` |
 | History | `~/Library/Application Support/Superkeet/history.json` |
 | Usage stats | `~/Library/Application Support/Superkeet/usage-stats.json` |
+| Vocabulary | `~/Library/Application Support/Superkeet/vocabulary.json` |
 | MCP servers | `~/Library/Application Support/Superkeet/mcp-servers.json` |
 | Action audit log | `~/Library/Application Support/Superkeet/action-audit.log` |
 | Bundled engine | `Superkeet.app/Contents/Resources/bin/parakeet` |
@@ -326,6 +371,14 @@ Common causes:
 - microphone permission denied
 - no available audio input device
 - slow model load on first startup
+
+### Accessibility is on in System Settings but shortcuts don't work
+
+After a reinstall or a locally signed build, macOS can keep honouring an older
+copy of Superkeet. Open `Settings > General`, click **Open Settings** beside
+Accessibility access, and come back. If access is still off, a **Reset…**
+button appears: it runs `tccutil reset Accessibility com.superkeet.app`, which
+removes only Superkeet's entry, then asks for access again.
 
 ### `parakeet devices` shows no inputs
 

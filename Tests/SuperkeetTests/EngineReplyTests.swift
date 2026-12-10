@@ -11,6 +11,16 @@ final class EngineReplyTests: XCTestCase {
         XCTAssertNil(reply.rejection)
     }
 
+    func testVocabularySupportIsReadFromTheFeatureList() throws {
+        let older = try XCTUnwrap(EngineReply(decoding: #"{"status":"ok","state":"idle","protocol_version":2}"#))
+        XCTAssertFalse(older.favoursVocabulary)
+        let newer = try XCTUnwrap(EngineReply(decoding:
+            #"{"status":"ok","state":"idle","protocol_version":2,"features":["vocabulary","early_start"]}"#))
+        XCTAssertTrue(newer.favoursVocabulary)
+        let other = try XCTUnwrap(EngineReply(decoding: #"{"status":"ok","state":"idle","features":[]}"#))
+        XCTAssertFalse(other.favoursVocabulary)
+    }
+
     func testErrorReplyCarriesTheEngineReason() throws {
         let reply = try XCTUnwrap(EngineReply(decoding:
             #"{"status":"error","message":"Could not start audio capture: Input device 'USB Mic' not found","protocol_version":2}"#))
