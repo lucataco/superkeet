@@ -1,6 +1,13 @@
 import XCTest
 @testable import Superkeet
 
+extension TypingFocus {
+    static func fixture(_ location: Int, fieldID: pid_t = 42) -> Self {
+        Self(window: AXUIElementCreateApplication(41), field: AXUIElementCreateApplication(fieldID),
+             selection: CFRange(location: location, length: 0))
+    }
+}
+
 @MainActor
 final class NativeTypeTextTests: XCTestCase {
     final class Typer: NativeTextTyping {
@@ -31,6 +38,14 @@ final class NativeTypeTextTests: XCTestCase {
         XCTAssertEqual(field?.text, "milk, eggs and bread")
         XCTAssertEqual(field?.target, .named("Body"))
         XCTAssertEqual(field?.fullText, "milk, eggs and bread into Body", "If Body is not an app, the whole phrase is the text.")
+    }
+
+    func testDeicticTypingKeepsQuotedWords() {
+        XCTAssertEqual(NativeTypeRecipe.recipe(for: "put Great news in there.")?.fullText, "Great news")
+        XCTAssertEqual(NativeTypeRecipe.recipe(for: "put “leave it in there”")?.fullText, "leave it in there")
+        XCTAssertEqual(NativeTypeRecipe.recipe(for: "type leave it in there")?.fullText, "leave it in there")
+        XCTAssertEqual(NativeTypeRecipe.recipe(for: "title this one Travel expenses")?.fullText, "Travel expenses")
+        XCTAssertEqual(NativeTypeRecipe.recipe(for: "title this “one day”")?.fullText, "one day")
     }
 
     func testRecipesDeferToShortcutsAndIgnoreNonTyping() {
@@ -79,26 +94,68 @@ final class NativeTypeTextTests: XCTestCase {
         XCTAssertEqual(typer.typed.count, 1)
     }
 
-    func testSystemTyperChunksTextAndPressesReturnBetweenLines() async throws {
+    func testSystemTyperSendsNewlinesAsTextWithoutPressingReturn() async throws {
         let url = URL(fileURLWithPath: "/fixture/Applications/Notes.app")
         let posted = OSAllocatedUnfairLockBox<[String]>([])
-        let returns = OSAllocatedUnfairLockBox(0)
         let ownApp = NSRunningApplication.current
         var environment = SystemTextTyper.Environment()
         environment.accessibilityTrusted = { true }
         environment.runningApplication = { _ in ownApp }
         environment.frontmostProcessIdentifier = { ownApp.processIdentifier }
         environment.postText = { chunk in posted.mutate { $0.append(chunk) }; return true }
-        environment.postReturn = { returns.mutate { $0 += 1 }; return true }
+        environment.focus = { _ in .fixture(posted.value.joined().utf16.count) }
         environment.chunkDelay = .zero
 
         let pid = try await SystemTextTyper(environment: environment).type("hello\nthe quick brown fox jumps over the lazy dog", inApplicationAt: url)
         XCTAssertEqual(pid, ownApp.processIdentifier)
-        XCTAssertEqual(returns.value, 1)
-        XCTAssertEqual(posted.value.joined(), "hellothe quick brown fox jumps over the lazy dog")
+        XCTAssertEqual(posted.value.joined(), "hello\nthe quick brown fox jumps over the lazy dog")
         XCTAssertTrue(posted.value.allSatisfy { $0.utf16.count <= SystemTextTyper.chunkLength })
         XCTAssertEqual(SystemTextTyper.chunks(of: ""), [])
         XCTAssertEqual(SystemTextTyper.chunks(of: "héllo 👋 wörld").joined(), "héllo 👋 wörld")
+    }
+
+    func testFocusChangeStopsTypingBetweenChunks() async {
+        let app = NSRunningApplication.current
+        var posts = 0
+        var environment = SystemTextTyper.Environment()
+        environment.accessibilityTrusted = { true }
+        environment.runningApplication = { _ in app }
+        environment.frontmostProcessIdentifier = { posts == 0 ? app.processIdentifier : nil }
+        environment.focus = { _ in .fixture(posts * 20) }
+        environment.postText = { _ in posts += 1; return true }
+        environment.chunkDelay = .zero
+        do {
+            _ = try await SystemTextTyper(environment: environment).type(String(repeating: "x", count: 60),
+                inApplicationAt: URL(fileURLWithPath: "/fixture/Notes.app"))
+            XCTFail("Should have stopped")
+        } catch {
+            XCTAssertEqual(posts, 1)
+        }
+    }
+
+    func testSameAppFocusChangeTakeoverAndMissingCaretEvidenceStopAfterOnePost() async {
+        for interruption in ["field", "input", "caret"] {
+            let app = NSRunningApplication.current
+            var posts = 0
+            var environment = SystemTextTyper.Environment()
+            environment.accessibilityTrusted = { true }
+            environment.runningApplication = { _ in app }
+            environment.frontmostProcessIdentifier = { app.processIdentifier }
+            environment.revision = { interruption == "input" ? UInt64(posts) : 0 }
+            environment.focus = { _ in
+                .fixture(interruption == "caret" ? 0 : posts * 20, fieldID: interruption == "field" && posts > 0 ? 43 : 42)
+            }
+            environment.postText = { _ in posts += 1; return true }
+            environment.chunkDelay = .zero
+            environment.verificationTimeout = .zero
+            do {
+                _ = try await SystemTextTyper(environment: environment).type(String(repeating: "x", count: 60),
+                    inApplicationAt: URL(fileURLWithPath: "/fixture/Notes.app"))
+                XCTFail(interruption)
+            } catch {
+                XCTAssertEqual(posts, 1, interruption)
+            }
+        }
     }
 
     func testSystemTyperRefusesWithoutAccessibilityOrRunningApp() async {

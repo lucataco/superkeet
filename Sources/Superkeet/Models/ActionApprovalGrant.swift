@@ -9,7 +9,8 @@ enum ActionApprovalGrant: Equatable, Hashable, Sendable {
         case .exact(let toolID, let arguments):
             return toolID == spec.id && Self.canonical(arguments) == Self.canonical(argumentsJSON)
         case .similar(let toolID, let target):
-            return toolID == spec.id && spec.risk != .destructive && target == Self.target(of: spec, argumentsJSON: argumentsJSON)
+            return toolID == spec.id && Self.supportsSimilar(spec, argumentsJSON: argumentsJSON)
+                && target == Self.target(of: spec, argumentsJSON: argumentsJSON)
         }
     }
 
@@ -22,7 +23,7 @@ enum ActionApprovalGrant: Equatable, Hashable, Sendable {
     }
 
     static func supportsSimilar(_ spec: ActionToolSpec, argumentsJSON: String) -> Bool {
-        spec.risk == .mutating && target(of: spec, argumentsJSON: argumentsJSON) != nil
+        spec.risk == .mutating && spec.toolName == "scroll" && target(of: spec, argumentsJSON: argumentsJSON) != nil
     }
 
     static func target(of spec: ActionToolSpec, argumentsJSON: String) -> String? {

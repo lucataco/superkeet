@@ -20,7 +20,7 @@ struct NativeTypeRecipe: Equatable, Sendable {
         #"\A(?:type|write|enter|input|put|insert|dictate|jot)(?:\s+(?:in|out|down))?\s+(?:the\s+(?:text|words?|phrase|following)\s+)?(?:that\s+says\s+)?(.+)\z"#,
         #"\A(?:make|have|let)\s+(?:the\s+|this\s+|that\s+|its\s+|it\s+)?(?:new\s+)?(?:title|heading|header|headline|name|subject|note|text|body|first\s+line|line|field|document|it|this|that)?\s*(?:say|read|be|show|contain)\s+(.+)\z"#,
         #"\A(?:set|change|update)\s+(?:the\s+|its\s+)?(?:title|heading|header|headline|name|subject|text|body|first\s+line)\s+to\s+(.+)\z"#,
-        #"\A(?:name|title|call)\s+(?:it|this|the\s+(?:note|document|file))\s+(.+)\z"#
+        #"\A(?:name|title|call)\s+(?:it|this(?:\s+one)?|the\s+(?:note|document|file))\s+(.+)\z"#
     ].compactMap { try? NSRegularExpression(pattern: $0, options: .caseInsensitive) }
 
     private static let trailingTarget = try? NSRegularExpression(
@@ -36,6 +36,13 @@ struct NativeTypeRecipe: Equatable, Sendable {
                   let range = Range(match.range(at: 1), in: stripped) else { continue }
             var text = String(stripped[range])
             let fullText = unquoted(text)
+            // In "put … in there" the final words point at the current field.
+            // A closing quote after "there" keeps those words in the dictated text.
+            if stripped.lowercased().hasPrefix("put "),
+               let suffix = text.range(of: #"\s+in\s+there\.?\z"#, options: [.regularExpression, .caseInsensitive]) {
+                let content = unquoted(String(text[..<suffix.lowerBound]))
+                if !content.isEmpty { return NativeTypeRecipe(text: content, target: .current) }
+            }
             var target = Target.current
             if let trailingTarget,
                let trailing = trailingTarget.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),

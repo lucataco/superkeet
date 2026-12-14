@@ -55,6 +55,18 @@ final class ActionApprovalPolicyTests: XCTestCase {
         }
     }
 
+    func testAutoApprovalRequiresReviewForUnidentifiedAndSensitiveControls() throws {
+        var click = ActionToolSpec(descriptor: MCPToolDescriptor(serverID: UUID(), serverName: "driver", name: "click",
+            title: nil, description: nil, risk: .mutating, inputSchemaJSON: "{}"))
+        XCTAssertTrue(ActionApprovalPolicy.autoApprove.requiresApproval(for: click))
+        click.observedTarget = "Next tab"
+        XCTAssertFalse(ActionApprovalPolicy.autoApprove.requiresApproval(for: click))
+        click.observedTarget = "Delete all"
+        XCTAssertTrue(ActionApprovalPolicy.autoApprove.requiresApproval(for: click))
+        let enter = NativeOpenAction.pressShortcut(app: "Messages", shortcut: try XCTUnwrap(KeyboardShortcut(keys: ["return"])))
+        XCTAssertTrue(ActionApprovalPolicy.autoApprove.requiresApproval(for: enter.spec))
+    }
+
     func testYoloPolicyIsNamedForWhatItDoes() {
         XCTAssertEqual(ActionApprovalPolicy.autoApprove.title, "Just Do It (YOLO)")
         XCTAssertTrue(ActionApprovalPolicy.autoApprove.subtitle.contains("destructive"))

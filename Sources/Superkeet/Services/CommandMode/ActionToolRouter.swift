@@ -1,9 +1,17 @@
+import AppKit
 import Foundation
+
+/// Recovery attempts belong to the command which initiated the tool call.
+enum ActionDispatch {
+    @TaskLocal static var clauseIndex: Int?
+    @TaskLocal static var budget: AgentSessionController.StepBudget?
+}
 
 @MainActor
 protocol ActionMCPManaging: AnyObject, Sendable {
-    func state(for id: UUID) -> MCPClientManager.ConnectionState
-    func connect(_ server: MCPServerConfiguration) async
+    func connectionGeneration(for id: UUID) -> UUID?
+    func isConnected(to server: MCPServerConfiguration) -> Bool
+    func connectIfNeeded(_ server: MCPServerConfiguration) async
     func allTools() -> [MCPToolDescriptor]
     func callTool(serverID: UUID, toolName: String, argumentsJSON: String, structured: Bool) async throws -> String
 }
@@ -12,6 +20,7 @@ protocol ActionMCPManaging: AnyObject, Sendable {
 final class ActionToolRouter: ActionRouting {
     static let shared = ActionToolRouter()
 
+    private let discoveryTimeout: Double
     private let manager: any ActionMCPManaging
     private let injectedConfigStore: MCPServerConfigStore?
     private var configStore: MCPServerConfigStore { injectedConfigStore ?? .shared }
@@ -22,6 +31,7 @@ final class ActionToolRouter: ActionRouting {
     private let callTool: @Sendable (UUID, String, String, Bool) async throws -> String
 
     init(
+        discoveryTimeout: Double = 1.5,
         manager: (any ActionMCPManaging)? = nil,
         approvals: ActionApprovalController? = nil,
         audit: ActionAuditStore? = nil,
@@ -30,6 +40,7 @@ final class ActionToolRouter: ActionRouting {
         nativeExecutor: (any NativeActionExecuting)? = nil,
         configStore: MCPServerConfigStore? = nil
     ) {
+        self.discoveryTimeout = discoveryTimeout
         self.manager = manager ?? MCPClientManager.shared
         self.injectedConfigStore = configStore
         self.approvals = approvals ?? .shared
@@ -43,21 +54,82 @@ final class ActionToolRouter: ActionRouting {
     }
 
     func prepareTools() async throws -> [ActionToolSpec] {
+        try await prepareTools(for: ActionIntent(goal: "", action: .other))
+    }
+
+    func prepareTools(for intent: ActionIntent) async throws -> [ActionToolSpec] {
         dispatchPrecondition(condition: .onQueue(.main))
         try Task.checkCancellation()
-        let servers = settings.actionsEnabled ? configStore.enabledServers : []
+        var servers = settings.actionsEnabled ? configStore.enabledServers : []
         guard !servers.isEmpty else { throw ActionExecutionError.noMCPServersEnabled }
-        for server in servers where !manager.state(for: server.id).isConnected {
-            try Task.checkCancellation()
-            guard settings.actionsEnabled, configStore.enabledServers.contains(where: { $0.id == server.id }) else { continue }
-            await manager.connect(server)
+        if intent.scope == .activeTab {
+            servers = servers.filter { ActionToolFilter.isChromeAutomation($0.trimmedName) }
+            guard ActionIntentPolicy.targetsActiveChromeTab(intent), servers.count == 1 else {
+                throw ActionExecutionError.activeChromeTabUnavailable
+            }
+        }
+        let pending = servers.filter { !manager.isConnected(to: $0) }
+        if !pending.isEmpty, !hasReadyObserver(servers, for: intent) {
+            await withTaskGroup(of: Void.self) { group in
+                for server in pending {
+                    group.addTask { [self] in await discover(server) }
+                }
+                for await _ in group where hasReadyObserver(servers, for: intent) {
+                    group.cancelAll()
+                    break
+                }
+            }
         }
         try Task.checkCancellation()
-        let enabledIDs = settings.actionsEnabled ? Set(configStore.enabledServers.map(\.id)) : []
-        guard !enabledIDs.isEmpty else { throw ActionExecutionError.noMCPServersEnabled }
+        let enabled = settings.actionsEnabled ? configStore.enabledServers : []
+        guard !enabled.isEmpty else { throw ActionExecutionError.noMCPServersEnabled }
+        let current = servers.filter { enabled.contains($0) && manager.isConnected(to: $0) }
+        if intent.scope == .activeTab {
+            guard current.count == 1, enabled.filter({ ActionToolFilter.isChromeAutomation($0.trimmedName) }).count == 1 else {
+                throw ActionExecutionError.activeChromeTabUnavailable
+            }
+        }
+        let enabledIDs = Set(current.map(\.id))
         let tools = manager.allTools().filter { enabledIDs.contains($0.serverID) }.map(ActionToolSpec.init(descriptor:))
         guard !tools.isEmpty else { throw ActionExecutionError.noTools }
-        return ActionObservationPolicy.markingLiveObservations(tools)
+        return ActionObservationPolicy.markingLiveObservations(tools).map { tool in
+            var spec = tool
+            spec.connectionGeneration = manager.connectionGeneration(for: spec.serverID)
+            return spec
+        }
+    }
+
+    private func discover(_ server: MCPServerConfiguration) async {
+        guard settings.actionsEnabled, configStore.enabledServers.contains(server), !Task.isCancelled else { return }
+        try? await AsyncTimeout.run(seconds: discoveryTimeout, timeoutError: MCPConnectionError.timedOut) { [manager] in
+            await manager.connectIfNeeded(server)
+        }
+    }
+
+    /// Only a known desktop capability can short-circuit discovery. A generic request
+    /// or a named browser may need a different provider.
+    private func hasReadyObserver(_ servers: [MCPServerConfiguration], for intent: ActionIntent) -> Bool {
+        guard [.click, .scroll, .readScreen].contains(intent.action), intent.scope == nil, intent.browser == nil else { return false }
+        let tools = manager.allTools()
+        return servers.contains { server in
+            guard manager.isConnected(to: server) else { return false }
+            let names = Set(tools.filter { $0.serverID == server.id }.map(\.name))
+            guard names.contains("get_window_state") else { return false }
+            switch intent.action {
+            case .click: return names.contains("click")
+            case .scroll: return names.contains("scroll")
+            default: return true
+            }
+        }
+    }
+
+    private func validateConnection(_ spec: ActionToolSpec) throws {
+        guard let generation = spec.connectionGeneration else { return }
+        guard settings.actionsEnabled, let server = configStore.enabledServers.first(where: { $0.id == spec.serverID }),
+              manager.isConnected(to: server),
+              manager.connectionGeneration(for: spec.serverID) == generation else {
+            throw ActionExecutionError.unsafeTarget("The tool connection changed. Inspect the target again.")
+        }
     }
 
     func execute(spec: ActionToolSpec, argumentsJSON: String) async throws -> String {
@@ -67,6 +139,9 @@ final class ActionToolRouter: ActionRouting {
     func execute(spec: ActionToolSpec, argumentsJSON: String, dictated: Bool) async throws -> String {
         dispatchPrecondition(condition: .onQueue(.main))
         try Task.checkCancellation()
+        try validateConnection(spec)
+        let revision = UserInputActivity.shared.actionRevision
+        let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let canonical = try canonicalSpec(spec)
         var argumentsJSON = ActionArgumentNormalizer.normalize(
             argumentsJSON: argumentsJSON,
@@ -86,7 +161,8 @@ final class ActionToolRouter: ActionRouting {
         let spec = resolved
 
         var successOutcome = "succeeded"
-        if settings.actionApprovalPolicy.requiresApproval(for: spec) {
+        let asks = settings.actionApprovalPolicy.requiresApproval(for: spec)
+        if asks {
             if approvals.isGranted(spec, argumentsJSON: argumentsJSON) {
                 successOutcome = "succeeded (pre-approved)"
             } else {
@@ -109,13 +185,25 @@ final class ActionToolRouter: ActionRouting {
         let started = clock.now
         do {
             try Task.checkCancellation()
+            try validateConnection(spec)
+            if spec.risk.meansChange {
+                try ActionDispatch.budget?.checkControl()
+                guard UserInputActivity.shared.actionRevision == revision,
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == foreground else {
+                    throw ActionExecutionError.unsafeTarget("Focus changed during approval. Review the target again.")
+                }
+            }
             let timeout = max(5, settings.actionTimeoutSeconds)
             let finalArguments = argumentsJSON
             let structured = spec.compactObservation
             let output = try await AsyncTimeout.run(
                 seconds: Double(timeout),
                 timeoutError: ActionExecutionError.timedOut
-            ) { [callTool, nativeExecutor] in
+            ) { @MainActor [self] in
+                try Task.checkCancellation()
+                try validateConnection(spec)
+                try ActionDispatch.budget?.checkDeadline()
+                if spec.risk.meansChange { try ActionDispatch.budget?.checkControl() }
                 if let nativeAction {
                     return try await nativeExecutor.execute(nativeAction)
                 }
@@ -123,14 +211,19 @@ final class ActionToolRouter: ActionRouting {
                     return try await callTool(spec.serverID, spec.toolName, finalArguments, structured)
                 } catch {
                     try Task.checkCancellation()
-                    guard !ActionErrorHandling.isCancellation(error), spec.toolName != "start_session",
+                    guard spec.risk == .readOnly, !ActionErrorHandling.isCancellation(error), spec.toolName != "start_session",
                           let session = Self.endedSessionID(in: error.localizedDescription) else { throw error }
                     let arguments = try ActionJSON.encode(["session": session])
+                    try validateConnection(spec)
+                    try ActionDispatch.budget?.reserve()
                     _ = try await callTool(spec.serverID, "start_session", arguments, false)
+                    try validateConnection(spec)
+                    try ActionDispatch.budget?.reserve()
                     try Task.checkCancellation()
                     return try await callTool(spec.serverID, spec.toolName, finalArguments, structured)
                 }
             }
+            try validateConnection(spec)
             record(spec, argumentsJSON, outcome: successOutcome,
                    detail: ActionObservationPolicy.auditDetail(for: spec, output: output, structured: structured),
                    durationMs: Self.milliseconds(started.duration(to: clock.now)))
@@ -168,7 +261,7 @@ final class ActionToolRouter: ActionRouting {
             }
             audit.record(serverName: "superkeet", toolName: "plan", risk: .mutating,
                          argumentsJSON: (try? ActionJSON.encode(["steps": plan.steps.map(\.summary)])) ?? "{}",
-                         outcome: outcome)
+                         outcome: outcome, commandID: ActionDispatch.budget?.id)
         }
         return decision
     }
@@ -194,8 +287,10 @@ final class ActionToolRouter: ActionRouting {
             risk: spec.risk,
             argumentsJSON: argumentsJSON,
             outcome: outcome,
-            detail: detail.map { ActionResultText.truncate(ActionRedactor.redactText($0)) },
-            durationMs: durationMs
+            detail: detail,
+            durationMs: durationMs,
+            commandID: ActionDispatch.budget?.id,
+            clauseIndex: ActionDispatch.clauseIndex
         )
     }
 }

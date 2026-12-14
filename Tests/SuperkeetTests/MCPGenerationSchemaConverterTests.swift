@@ -172,6 +172,73 @@ final class MCPGenerationSchemaConverterTests: XCTestCase {
     }
 
     @MainActor
+    func testFactQuestionWithNoReadToolsReturnsWithoutTypingOrInventingAnAnswer() async throws {
+        let task = "What time is it in Tokyo?"
+        let result = try await FoundationModelActionPlanner().run(task: task, tools: NativeOpenAction.tools, maxSteps: 3,
+            execute: { _, _ in XCTFail("A fact question must not change the desktop"); return "" }, onEvent: { _ in })
+        XCTAssertTrue(result.contains("couldn’t verify"))
+        let observer = ActionToolSpec(descriptor: MCPToolDescriptor(serverID: UUID(), serverName: "fixture", name: "list_windows",
+            title: nil, description: nil, risk: .readOnly, inputSchemaJSON: "{}"))
+        let bridges = FoundationModelActionPlanner.toolBridges(from: [observer] + NativeOpenAction.tools,
+            intent: HeuristicIntentExtractor.intent(for: "How many windows are open?")) { _, _ in "" }
+        XCTAssertEqual(bridges.map(\.name), ["list_windows"])
+        XCTAssertTrue(bridges.allSatisfy { $0.spec.risk == .readOnly })
+    }
+
+    @MainActor
+    func testToolBudgetUsesOneMeasurementWhenEverythingFitsAndLogarithmicSearchOtherwise() async {
+        var calls = 0
+        let fits = await FoundationModelActionPlanner.fittingPrefix(count: 40, budget: 400) { count in
+            calls += 1
+            return count * 10
+        }
+        XCTAssertEqual(fits, 40)
+        XCTAssertEqual(calls, 1)
+        calls = 0
+        let narrow = await FoundationModelActionPlanner.fittingPrefix(count: 40, budget: 173) { count in
+            calls += 1
+            return count * 10
+        }
+        XCTAssertEqual(narrow, 17)
+        XCTAssertLessThanOrEqual(calls, 7)
+    }
+
+    @MainActor
+    func testWarmDefinitionsRebindExecutionAndDoNotReuseConnectionOrChangedSchemas() async throws {
+        let intent = ActionIntent(goal: "do the thing", action: .other)
+        var spec = NativeOpenAction.tools[0]
+        let first = FoundationModelActionPlanner.toolBridges(from: [spec], intent: intent) { _, _ in "old" }
+        let generation = UUID()
+        spec.connectionGeneration = generation
+        let second = FoundationModelActionPlanner.toolBridges(from: [spec], intent: intent) { current, _ in
+            current.connectionGeneration == generation ? "current" : "stale"
+        }
+        let bridge = try XCTUnwrap(second.first)
+        XCTAssertEqual(try encoded(bridge.parameters), try encoded(XCTUnwrap(first.first).parameters))
+        let result = try await bridge.execute(bridge.spec, "{}")
+        XCTAssertEqual(result, "current")
+        let changed = ActionToolSpec(descriptor: MCPToolDescriptor(serverID: spec.serverID, serverName: spec.serverName,
+            name: spec.toolName, title: nil, description: spec.description, risk: spec.risk, inputSchemaJSON: #"{"type":"object"}"#))
+        let refreshed = FoundationModelActionPlanner.toolBridges(from: [changed], intent: intent) { _, _ in "" }
+        XCTAssertNotEqual(try encoded(bridge.parameters), try encoded(XCTUnwrap(refreshed.first).parameters))
+    }
+
+    @MainActor
+    func testDesktopRequestsDropUnrelatedToolsAndDisambiguateOverlappingNames() throws {
+        let first = UUID()
+        let other = UUID()
+        let tools = [(first, "get_window_state"), (first, "click"), (first, "run_process"), (other, "click")].map { id, name in
+            ActionToolSpec(descriptor: MCPToolDescriptor(serverID: id, serverName: id.uuidString, name: name,
+                title: nil, description: nil, risk: .readOnly, inputSchemaJSON: "{}"))
+        }
+        let intent = HeuristicIntentExtractor.intent(for: "click Save")
+        let bridges = FoundationModelActionPlanner.toolBridges(from: tools, intent: intent) { _, _ in "" }
+        XCTAssertEqual(Set(bridges.map(\.name)).count, 3)
+        XCTAssertFalse(bridges.contains { $0.spec.toolName == "run_process" })
+        XCTAssertEqual(Set(bridges.filter { $0.spec.toolName == "click" }.map(\.spec.serverID)), [first, other])
+    }
+
+    @MainActor
     func testPlannerRanksBeforeApplyingFortyToolCapAndKeepsNativeOpensFirst() throws {
         let fixture = try CuaToolRankingFixture.tools()
         let launch = try XCTUnwrap(fixture.first { $0.toolName == "launch_app" })

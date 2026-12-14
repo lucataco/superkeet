@@ -10,6 +10,55 @@ final class ObservationProjectionTests: XCTestCase {
 
     private func focus(_ text: String) -> Set<String> { HeuristicIntentExtractor.intent(for: text).routingTerms }
 
+    @MainActor
+    func testProcessingPreservesProjectedTextAndInvalidatesMalformedSnapshots() async throws {
+        let json = try notesJSON()
+        let terms = focus("create a new note")
+        var expected = ObservationBinding(sessionLabel: "fixture")
+        expected.absorb(resultJSON: json, toolName: "get_window_state")
+        let result = try await ObservationProjection.process(json: json, toolName: "get_window_state",
+                                                             binding: .init(sessionLabel: "fixture"), focus: terms)
+        XCTAssertEqual(result.binding, expected)
+        XCTAssertEqual(result.output, ObservationProjection.compact(json: json, focus: terms))
+        let invalid = try await ObservationProjection.process(json: "invalid", toolName: "get_window_state", binding: expected, focus: nil)
+        XCTAssertTrue(invalid.binding.elementTokens.isEmpty)
+        XCTAssertNil(invalid.binding.snapshotID)
+        XCTAssertNil(invalid.output)
+    }
+
+    @MainActor
+    func testObservationLatency() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["SUPERKEET_ACTION_BENCHMARKS"] == "1")
+        let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(notesJSON().utf8)) as? [String: Any])
+        let rows = try XCTUnwrap(fixture["elements"] as? [[String: Any]])
+        let terms = focus("create a new note")
+        for copies in [1, 10, 40] {
+            var root = fixture
+            root["elements"] = (0..<copies).flatMap { copy in
+                rows.map { element in
+                    var row = element
+                    row["element_index"] = (element["element_index"] as? Int ?? 0) + copy * 1_000
+                    return row
+                }
+            }
+            let data = try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys])
+            let json = try XCTUnwrap(String(data: data, encoding: .utf8))
+            var samples: [Double] = []
+            for trial in 0..<28 {
+                let start = ContinuousClock.now
+                let (binding, result) = try await ObservationProjection.process(
+                    json: json, toolName: "get_window_state", binding: ObservationBinding(), focus: terms
+                )
+                let elapsed = start.duration(to: .now)
+                XCTAssertFalse(binding.elementTokens.isEmpty)
+                XCTAssertNotNil(result)
+                if trial >= 3 { samples.append(elapsed / .milliseconds(1)) }
+            }
+            samples.sort()
+            print("Observation \(rows.count * copies) elements, median \(samples[12]) ms, p90 \(samples[22]) ms")
+        }
+    }
+
     func testNewNoteStepSurfacesTheToolbarButtonAndFileMenuItemFirst() throws {
         let text = try XCTUnwrap(ObservationProjection.compact(json: notesJSON(), focus: focus("create a new note")))
         let lines = text.split(separator: "\n").map(String.init)

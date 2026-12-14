@@ -28,7 +28,21 @@ final class ActionAuditStoreTests: XCTestCase {
         XCTAssertEqual(entries.first?.toolName, "navigate")
         XCTAssertEqual(entries.first?.risk, "mutating")
         XCTAssertFalse(entries.first?.arguments.contains("super-secret") ?? true)
-        XCTAssertTrue(entries.first?.arguments.contains("example.com") ?? false)
+        XCTAssertEqual(entries.first?.arguments, "{}")
+    }
+
+    func testTextNeverReappearsInAuditDetailsOrPlanSummaries() throws {
+        let (dir, store) = makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for outcome in ["speculative", "succeeded", "failed", "cancelled"] {
+            store.record(serverName: "superkeet", toolName: "type_text", risk: .mutating,
+                         argumentsJSON: #"{"text":"canary-791","app":"Notes"}"#,
+                         outcome: outcome, detail: "Typed “canary-791” in Notes")
+        }
+        store.record(serverName: "superkeet", toolName: "plan", risk: .mutating,
+                     argumentsJSON: #"{"steps":["Type canary-791 in Notes"]}"#, outcome: "plan denied")
+        XCTAssertEqual(store.entries().count, 5)
+        XCTAssertFalse(try String(contentsOf: store.logFileURL, encoding: .utf8).contains("canary-791"))
     }
 
     func testMultipleRecordsAppend() {
@@ -112,17 +126,16 @@ final class ActionAuditStoreTests: XCTestCase {
         XCTAssertLessThan(entries.count, 5)
     }
 
-    func testAuditBoundaryPreservesGenericTitleQueryButRedactsSecretsBeforeTruncation() throws {
+    func testAuditBoundaryDropsFreeTextAndSecrets() throws {
         let (dir, store) = makeStore()
         defer { try? FileManager.default.removeItem(at: dir) }
         store.record(serverName: "fixture", toolName: "search", risk: .readOnly,
                      argumentsJSON: #"{"title":"DNS records","query":"catacolabs.com","token":"fixture-token"}"#, outcome: "succeeded",
                      detail: "password=\"" + String(repeating: "private-secret ", count: 1_000) + "\" public suffix")
         let entry = try XCTUnwrap(store.entries().first)
-        XCTAssertTrue(entry.arguments.contains("catacolabs.com"))
-        XCTAssertTrue(entry.arguments.contains("DNS records"))
+        XCTAssertEqual(entry.arguments, "{}")
         XCTAssertFalse(entry.arguments.contains("fixture-token"))
         XCTAssertFalse(entry.detail?.contains("private-secret") == true)
-        XCTAssertTrue(entry.detail?.contains("public suffix") == true)
+        XCTAssertNil(entry.detail)
     }
 }

@@ -52,14 +52,26 @@ struct NativeLaunchWaiter {
     var timeout: Duration = .seconds(4)
     var pollInterval: Duration = .milliseconds(100)
 
-    func wait(until isReady: () -> Bool) async throws -> Bool {
-        let clock = ContinuousClock()
-        let deadline = clock.now + timeout
-        while true {
-            try Task.checkCancellation()
-            if isReady() { return true }
-            guard clock.now < deadline else { return false }
-            try await clock.sleep(for: pollInterval)
+    func wait(events: (stream: AsyncStream<Void>, continuation: AsyncStream<Void>.Continuation) =
+              AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1)),
+              until isReady: () -> Bool) async throws -> Bool {
+        try Task.checkCancellation()
+        if isReady() { return true }
+        let deadline = ContinuousClock.now + timeout
+        let timer = Task { [events] in
+            while !Task.isCancelled {
+                try await Task.sleep(until: min(.now + pollInterval, deadline), clock: .continuous)
+                events.continuation.yield(())
+                if ContinuousClock.now >= deadline { return }
+            }
         }
+        defer { timer.cancel() }
+        for await _ in events.stream {
+            try Task.checkCancellation()
+            if ContinuousClock.now >= deadline { break }
+            if isReady() { return true }
+        }
+        try Task.checkCancellation()
+        return isReady()
     }
 }

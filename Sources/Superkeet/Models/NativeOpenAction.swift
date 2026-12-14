@@ -56,18 +56,23 @@ enum NativeOpenAction: Equatable, Sendable {
         case .pressShortcut: spec = Self.tools[2]
         case .typeText: spec = Self.tools[3]
         }
+        if case .pressShortcut(_, let shortcut) = self, shortcut.key == "return", !isApprovalExempt {
+            spec.requiresReview = true
+        }
         spec.approvalExempt = isApprovalExempt
         return spec
     }
 
-    static let benignShortcuts: Set<KeyboardShortcut> = Set([["cmd", "n"], ["cmd", "t"], ["return"]].compactMap { KeyboardShortcut(keys: $0) })
+    static let benignShortcuts: Set<KeyboardShortcut> = Set([["cmd", "n"], ["cmd", "t"]].compactMap { KeyboardShortcut(keys: $0) })
 
     /// Typing the words the user just dictated into the app they named is what they asked for,
     /// so like opening an app it runs without a card under the default policy.
     var isApprovalExempt: Bool {
         switch self {
         case .openApp, .openURL, .typeText: return true
-        case .pressShortcut(_, let shortcut): return Self.benignShortcuts.contains(shortcut)
+        case .pressShortcut(let app, let shortcut):
+            return Self.benignShortcuts.contains(shortcut)
+                || (AppResolver.normalizedName(app) == "photo booth" && shortcut == KeyboardShortcut(keys: ["return"]))
         }
     }
 

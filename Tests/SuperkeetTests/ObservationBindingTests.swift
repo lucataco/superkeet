@@ -34,13 +34,34 @@ final class ObservationBindingTests: XCTestCase {
         XCTAssertEqual(binding.elementTokens, [184: "tok184", 290: "tok290"])
         XCTAssertNil(binding.session)
 
-        let completed = try object(binding.completing(argumentsJSON: #"{"element_index":184}"#, schemaJSON: clickSchema, currentPID: nil))
+        let arguments = binding.completing(argumentsJSON: #"{"element_index":184}"#, schemaJSON: clickSchema, currentPID: nil)
+        XCTAssertEqual(binding.label(for: arguments), "New Note")
+        let completed = try object(arguments)
         XCTAssertEqual(completed["element_index"] as? Int, 184)
         XCTAssertEqual(completed["element_token"] as? String, "tok184")
         XCTAssertEqual(completed["snapshot_id"] as? String, "s1a2b3c4d")
         XCTAssertEqual(completed["pid"] as? Int, 18348)
         XCTAssertEqual(completed["window_id"] as? Int, 1)
         XCTAssertNil(completed["session"])
+    }
+
+    func testOnlyExactIntegersCanIdentifyAnObservedElement() throws {
+        let args = try object(#"{"valid":184,"flag":true,"fraction":184.5,"string":"184"}"#)
+        XCTAssertEqual(ActionJSON.integer(args["valid"]), 184)
+        for key in ["flag", "fraction", "string"] {
+            XCTAssertNil(ActionJSON.integer(args[key]), key)
+        }
+    }
+
+    func testElementHandlesNeverCrossWindowOrProcessBoundaries() throws {
+        var binding = ObservationBinding()
+        binding.absorb(resultJSON: windowState, toolName: "get_window_state")
+        binding.absorb(resultJSON: #"{"windows":[{"pid":18348,"window_id":2},{"pid":2,"window_id":3}]}"#, toolName: "list_windows")
+        for args in [#"{"pid":18348,"window_id":2,"element_index":184}"#, #"{"pid":2,"window_id":3,"element_index":184}"#] {
+            let completed = try object(binding.completing(argumentsJSON: args, schemaJSON: clickSchema, currentPID: nil))
+            XCTAssertNil(completed["element_token"])
+            XCTAssertNil(completed["snapshot_id"])
+        }
     }
 
     func testInventedHandlesAreReplacedOrDropped() throws {
@@ -57,7 +78,7 @@ final class ObservationBindingTests: XCTestCase {
 
         let unknownElement = try object(binding.completing(argumentsJSON: #"{"element_index":999}"#, schemaJSON: clickSchema, currentPID: nil))
         XCTAssertNil(unknownElement["element_token"], "No token for an index that was never observed; the server fails closed on index + snapshot.")
-        XCTAssertEqual(unknownElement["snapshot_id"] as? String, "s1a2b3c4d")
+        XCTAssertNil(unknownElement["snapshot_id"])
 
         let tokenOnly = try object(binding.completing(argumentsJSON: #"{"element_token":"made-up","snapshot_id":"nope"}"#, schemaJSON: clickSchema, currentPID: nil))
         XCTAssertNil(tokenOnly["element_token"])
@@ -95,7 +116,8 @@ final class ObservationBindingTests: XCTestCase {
         XCTAssertEqual(fresh["pid"] as? Int, 4242)
         XCTAssertNil(fresh["window_id"], "No window is known for the new app yet.")
         let element = try object(binding.completing(argumentsJSON: #"{"element_index":290}"#, schemaJSON: clickSchema, currentPID: 4242))
-        XCTAssertEqual(element["pid"] as? Int, 18348, "An element belongs to the window it was observed in.")
+        XCTAssertNil(element["element_token"])
+        XCTAssertNil(element["snapshot_id"])
     }
 
     func testUnchangedArgumentsAndUnknownShapesPassThrough() {

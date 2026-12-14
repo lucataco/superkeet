@@ -457,6 +457,26 @@ final class AgentSessionControllerTests: XCTestCase {
         XCTAssertFalse(AgentSessionController.Phase.cancelled.showsHUD)
     }
 
+    func testReturningToAnEarlierAppReactivatesIt() async {
+        let router = FakeRouter(specs: [])
+        let controller = AgentSessionController(router: router, resolveApp: {
+            URL(fileURLWithPath: "/fixture/\($0).app")
+        }, frontmostApp: { "Safari" })
+        controller.handleCommand("Open Notes then open Safari then switch to Notes")
+        await waitUntilFinished(controller)
+        XCTAssertEqual(router.executed, ["open_app", "open_app", "open_app"])
+    }
+
+    func testPlannerWithoutToolEvidenceGetsNoCheckmarkWithInventory() async {
+        let router = FakeRouter(specs: [makeSpec()])
+        let planner = FakePlanner(calls: 0, result: "I couldn't do that.")
+        let controller = AgentSessionController(router: router, plannerFactory: { planner })
+        controller.handleCommand("Summarize this document")
+        await waitUntilFinished(controller)
+        XCTAssertTrue(controller.checklist.lines.isEmpty)
+        XCTAssertEqual(controller.checklist.replies, ["I couldn't do that."])
+    }
+
     func testRunsCommandToCompletion() async {
         let router = FakeRouter(specs: [makeSpec()])
         let planner = FakePlanner(calls: 1)
@@ -549,6 +569,70 @@ final class AgentSessionControllerTests: XCTestCase {
                                intentRouterFactory: { intentRouter },
                                resolveApp: { [self] in fixtureResolver($0) }, isAppRunning: { _ in true },
                                frontmostApp: { frontmost })
+    }
+
+    func testStandaloneHoldDoesNotCallEitherModel() async {
+        let reader = FakeIntentRouter()
+        let planner = FakePlanner(calls: 0)
+        let controller = routedController(reader, router: FakeRouter(specs: []), planner: planner)
+        controller.handleCommand("Uh, hold on.")
+        await waitUntilFinished(controller)
+        XCTAssertEqual(controller.phase, .finished("Nothing to do."))
+        XCTAssertTrue(reader.asked.isEmpty)
+        XCTAssertFalse(planner.invoked)
+        XCTAssertNil(ActionSteering.parse("type hold on"))
+    }
+
+    func testScreenAndActiveTabRequestsSkipTheNativeIntentModel() async {
+        for text in ["click the blue button", "scroll down", "read this", "inspect the window",
+                     "summarize this page", "play my playlist", "what time is it in Tokyo?", "in the active Chrome tab find updates"] {
+            let reader = FakeIntentRouter()
+            reader.readings[text] = RoutedIntent(kind: .nothing)
+            let planner = FakePlanner(calls: 0)
+            let controller = routedController(reader, router: FakeRouter(specs: [makeSpec()]), planner: planner)
+            controller.handleCommand(text)
+            await waitUntilFinished(controller)
+            XCTAssertTrue(reader.asked.isEmpty, text)
+            XCTAssertTrue(planner.invoked, text)
+        }
+    }
+
+    func testEarlyReadingOnlyClassifiesAndReusesExactFinalWordingAndTarget() async throws {
+        let settings = AppSettings.shared
+        let saved = settings.actionIntentRouter
+        defer { settings.actionIntentRouter = saved }
+        settings.actionIntentRouter = .onDevice
+        let text = "I need my notes"
+        let reader = FakeIntentRouter()
+        reader.readings[text] = RoutedIntent(kind: .openApp, argument: "notes")
+        let router = FakeRouter(specs: [])
+        let controller = routedController(reader, router: router, planner: FakePlanner(calls: 0))
+        XCTAssertNil(controller.prepareReading("click the blue button"))
+        XCTAssertNil(controller.prepareReading("open Notes"))
+        XCTAssertNil(controller.prepareReading("do the thing then open Notes"))
+        let reading = try XCTUnwrap(controller.prepareReading(text))
+        _ = await reading.task.value
+        XCTAssertTrue(router.executed.isEmpty)
+        controller.handleCommand(text, handoff: SpeculativeHandoff(reading: reading))
+        await waitUntilFinished(controller)
+        XCTAssertEqual(reader.asked, [text])
+        XCTAssertEqual(router.executed, ["open_app"])
+
+        let stale = try XCTUnwrap(controller.prepareReading(text))
+        _ = await stale.task.value
+        let other = routedController(reader, router: router, planner: FakePlanner(calls: 0), frontmost: "Safari")
+        other.handleCommand(text, handoff: SpeculativeHandoff(reading: stale))
+        await waitUntilFinished(other)
+        XCTAssertEqual(reader.apps.last, "Safari")
+        XCTAssertEqual(reader.asked.count, 3)
+        let changed = try XCTUnwrap(controller.prepareReading(text))
+        _ = await changed.task.value
+        controller.handleCommand("do the thing", handoff: SpeculativeHandoff(reading: changed))
+        await waitUntilFinished(controller)
+        XCTAssertEqual(reader.asked.last, "do the thing")
+        XCTAssertEqual(router.executed, ["open_app", "open_app"])
+        settings.actionIntentRouter = .decisionModel
+        XCTAssertNil(controller.prepareReading(text), "Unfinished speech stays out of the decision model.")
     }
 
     func testALooselyWordedCommandRunsAsABuiltInActionWithoutThePlanner() async {
@@ -701,7 +785,7 @@ final class AgentSessionControllerTests: XCTestCase {
         let router = FakeRouter(specs: [makeSpec()])
         let planner = SequencePlanner([("open_app", #"{"name":"Notes"}"#), ("echo", "{}")])
         let controller = AgentSessionController(settings: .shared, router: router, plannerFactory: { planner },
-                                                resolveApp: { [self] in fixtureResolver($0) })
+                                                resolveApp: { [self] in fixtureResolver($0) }, frontmostApp: { "Notes" })
         controller.handleCommand("open the notes app and summarize my latest note", speculative: speculativeLaunch())
         await waitUntilFinished(controller)
 
@@ -740,7 +824,7 @@ final class AgentSessionControllerTests: XCTestCase {
         router.outputs["open_app"] = NativeLaunchedApp(name: "Notes", bundleIdentifier: "com.apple.Notes", processIdentifier: 91, windowReady: true).summary
         router.outputs["press_shortcut"] = "Pressed ⌘N in Notes (pid 91)."
         let controller = AgentSessionController(settings: .shared, router: router, plannerFactory: { nil },
-                                                resolveApp: { [self] in fixtureResolver($0) })
+                                                resolveApp: { [self] in fixtureResolver($0) }, frontmostApp: { "Notes" })
         controller.handleCommand("open the notes app and create a new note and open the notes app and create a new note")
         await waitUntilFinished(controller)
 
@@ -785,6 +869,39 @@ final class AgentSessionControllerTests: XCTestCase {
         }
     }
 
+    func testMissingWindowStopsBeforeShortcutOrTyping() async {
+        let router = FakeRouter(specs: [])
+        router.outputs["open_app"] = NativeLaunchedApp(name: "Notes", bundleIdentifier: nil, processIdentifier: 91, windowReady: false).summary
+        let controller = AgentSessionController(router: router, resolveApp: { [self] in fixtureResolver($0) },
+                                                awaitWindow: { _ in false })
+        controller.handleCommand("open Notes and create a new note and type hello")
+        await waitUntilFinished(controller)
+        XCTAssertEqual(router.executed, ["open_app"])
+        guard case .failed = controller.phase else { return XCTFail("Missing editor must stop the command") }
+    }
+
+    func testObservationCannotBeUsedAfterMutationOrOnAnotherServer() async {
+        let server = UUID()
+        func spec(_ name: String, _ id: UUID, _ risk: ActionToolRisk) -> ActionToolSpec {
+            ActionToolSpec(descriptor: MCPToolDescriptor(serverID: id, serverName: "fixture", name: name, title: nil,
+                description: nil, risk: risk, inputSchemaJSON: #"{"properties":{"pid":{},"window_id":{},"element_index":{},"element_token":{},"snapshot_id":{}}}"#))
+        }
+        for sameServer in [true, false] {
+            let tools = ActionObservationPolicy.markingLiveObservations([
+                spec("get_window_state", server, .readOnly), spec("click", sameServer ? server : UUID(), .mutating)
+            ])
+            let router = FakeRouter(specs: tools)
+            router.outputs["get_window_state"] = #"{"pid":42,"window_id":1,"snapshot_id":"s1","elements":[{"element_index":2,"element_token":"t"}]}"#
+            let click = ("click", #"{"element_index":2}"#)
+            let planner = SequencePlanner([("get_window_state", "{}"), click, click])
+            let controller = AgentSessionController(router: router, plannerFactory: { planner })
+            controller.handleCommand("inspect the controls")
+            await waitUntilFinished(controller)
+            XCTAssertEqual(router.executed, sameServer ? ["get_window_state", "click"] : ["get_window_state"])
+            guard case .failed = controller.phase else { return XCTFail("Stale click should have been blocked") }
+        }
+    }
+
     func testLaterStepsReceiveWhatEarlierStepsDid() async throws {
         let router = FakeRouter(specs: [makeSpec()])
         router.outputs["open_app"] = NativeLaunchedApp(name: "Notes", bundleIdentifier: "com.apple.Notes", processIdentifier: 91, windowReady: false).summary
@@ -793,7 +910,7 @@ final class AgentSessionControllerTests: XCTestCase {
         var awaited: [Int32] = []
         let controller = AgentSessionController(settings: .shared, router: router, plannerFactory: { planner },
                                                 resolveApp: { [self] in fixtureResolver($0) },
-                                                awaitWindow: { awaited.append($0); return false })
+                                                awaitWindow: { awaited.append($0); return true })
         controller.handleCommand("open the notes app, then summarize my latest note")
         await waitUntilFinished(controller)
 
@@ -808,7 +925,7 @@ final class AgentSessionControllerTests: XCTestCase {
         XCTAssertEqual(context.stepCount, 2)
         XCTAssertEqual(context.completed.map(\.clause), ["open the notes app"])
         XCTAssertEqual(context.currentApp?.processIdentifier, 91)
-        XCTAssertEqual(context.currentApp?.windowReady, false)
+        XCTAssertEqual(context.currentApp?.windowReady, true)
         XCTAssertTrue(context.instructions(for: call.task).contains("Notes is already open (pid 91"))
         XCTAssertEqual(controller.phase, .finished("Opened Notes (pid 91, com.apple.Notes). No window has appeared yet. Summarized the note."))
     }
@@ -905,6 +1022,24 @@ final class AgentSessionControllerTests: XCTestCase {
             if executed.count > after { throw ActionExecutionError.approvalDenied(spec.displayName) }
             return try await wrapped.execute(spec: spec, argumentsJSON: argumentsJSON)
         }
+    }
+
+    func testInputWhileObservingDiscardsTheSnapshotBeforeAnyEdit() async throws {
+        var observe = makeSpec(name: "get_window_state")
+        observe.compactObservation = true
+        let gate = ActionTestGate<String>()
+        let router = FakeRouter(specs: [observe, makeSpec(name: "click", risk: .mutating)])
+        router.executionGates = [gate]
+        let planner = SequencePlanner([("get_window_state", "{}"), ("click", "{}")])
+        let controller = AgentSessionController(router: router, plannerFactory: { planner })
+        controller.handleCommand("click Save")
+        try await waitFor { gate.entered }
+        UserInputActivity.shared.noteInput()
+        gate.resolve(.success(#"{"pid":1,"window_id":2,"elements":[]}"#))
+        await waitUntilFinished(controller)
+        XCTAssertEqual(router.executed, ["get_window_state"])
+        guard case .failed(let message) = controller.phase else { return XCTFail("Stale screen result accepted") }
+        XCTAssertTrue(message.contains("observation changed"), message)
     }
 
     func testCompactObservationsReachThePlannerProjectedAndRankedByTheStep() async throws {
@@ -1206,6 +1341,17 @@ final class AgentSessionControllerTests: XCTestCase {
         XCTAssertEqual(compound.checklist.lines.map(\.status), [.failed(reason: "The action took too long and was stopped.")])
     }
 
+    func testPlannerCannotRetryAnUncertainMutation() async {
+        let router = FakeRouter(specs: [makeSpec(name: "click", risk: .mutating)])
+        router.firstCallFailure = ActionExecutionError.timedOut
+        let controller = AgentSessionController(router: router, plannerFactory: { RecoveringPlanner() })
+        controller.handleCommand("select the first item")
+        await waitUntilFinished(controller)
+        XCTAssertEqual(router.executed, ["click"])
+        XCTAssertEqual(controller.phase, .failed(ActionExecutionError.timedOut.localizedDescription))
+        XCTAssertTrue(controller.checklist.hasFailedLine)
+    }
+
     func testAToolThatFailsButThePlannerRecoversFromLeavesTheLineDone() async {
         let router = FakeRouter(specs: [makeSpec(name: "get_browser_state")])
         router.firstCallFailure = ActionExecutionError.timedOut
@@ -1250,7 +1396,7 @@ final class AgentSessionControllerTests: XCTestCase {
         let controller = AgentSessionController(settings: .shared, router: router, plannerFactory: { planner })
         controller.handleCommand("check that the title says hello")
         await waitUntilFinished(controller)
-        XCTAssertEqual(controller.checklist.lines, [ActionLine(status: .done, title: "Check that the title says hello")])
+        XCTAssertTrue(controller.checklist.lines.isEmpty)
         XCTAssertEqual(controller.checklist.outcomeText(message: "unused", succeeded: true), "I couldn't find any active title that says hello.")
 
         let opener = FakeRouter(specs: [])
@@ -1350,7 +1496,7 @@ final class AgentSessionControllerTests: XCTestCase {
         XCTAssertTrue(controller.activityLog.contains { $0.hasPrefix("Later speech named a different app") })
     }
 
-    func testFailedSpeculativeLaunchIsReportedAndTheCommandOpensTheApp() async {
+    func testFailedSpeculativeLaunchIsReportedWithoutRetry() async {
         let router = FakeRouter(specs: [])
         router.preparationFailure = ActionExecutionError.noMCPServersEnabled
         let controller = AgentSessionController(settings: .shared, router: router, plannerFactory: { nil },
@@ -1358,8 +1504,8 @@ final class AgentSessionControllerTests: XCTestCase {
         controller.handleCommand("open Notes", speculative: speculativeLaunch(launched: false))
         await waitUntilFinished(controller)
 
-        XCTAssertEqual(router.executed, ["open_app"])
-        XCTAssertEqual(controller.phase, .finished("tool-output"))
+        XCTAssertTrue(router.executed.isEmpty)
+        guard case .failed = controller.phase else { return XCTFail("Expected failure") }
         XCTAssertTrue(controller.activityLog.first?.hasPrefix("Couldn't open Notes early: ") == true, controller.activityLog.first ?? "")
     }
 
@@ -1615,27 +1761,18 @@ final class AgentSessionControllerTests: XCTestCase {
         XCTAssertEqual(router.prepareCount, 1)
     }
 
-    func testMissingAppOpensWebWithoutPlannerPreparation() async {
-        let router = FakeRouter(specs: [])
-        let planner = FakePlanner(calls: 0)
-        let controller = AgentSessionController(settings: .shared, router: router, plannerFactory: { planner }, resolveApp: { _ in nil })
-        controller.handleCommand("open Missing")
-        await waitUntilFinished(controller)
-        XCTAssertEqual(router.executed, ["open_url"])
-        XCTAssertEqual(router.prepareCount, 0)
-        XCTAssertFalse(planner.invoked)
-        XCTAssertEqual(controller.phase, .finished("tool-output"))
-    }
-
-    func testMissingAppInACompoundStepOpensWebBeforePlanningTheRest() async {
-        let router = FakeRouter(specs: [makeSpec()])
-        let planner = FakePlanner(calls: 0)
-        let controller = AgentSessionController(settings: .shared, router: router, plannerFactory: { planner }, resolveApp: { _ in nil })
-        controller.handleCommand("open Missing and summarize the page")
-        await waitUntilFinished(controller)
-        XCTAssertEqual(router.executed, ["open_url"])
-        XCTAssertEqual(planner.tasks, ["summarize the page"])
-        XCTAssertEqual(controller.phase, .finished("tool-output done"))
+    func testUnresolvedOpenAndHelpRequestsStayLocalAndStopDependentWork() async {
+        for command in ["open Missing", "open Project Nightingale", "open Missing and summarize the page"] {
+            let router = FakeRouter(specs: [makeSpec()])
+            let planner = FakePlanner(calls: 0)
+            let controller = AgentSessionController(router: router, plannerFactory: { planner }, resolveApp: { _ in nil })
+            controller.handleCommand(command)
+            await waitUntilFinished(controller)
+            XCTAssertTrue(router.executed.isEmpty, command)
+            XCTAssertEqual(router.prepareCount, 0)
+            XCTAssertFalse(planner.invoked)
+            guard case .failed = controller.phase else { return XCTFail(command) }
+        }
     }
 
     func testMissingAppWithoutPlannerSurfacesResolutionError() async {

@@ -126,7 +126,7 @@ final class ActionApprovalControllerTests: XCTestCase {
         return ActionApprovalRequest(tool: spec, argumentsJSON: #"{"app":"\#(app)","keys":["cmd","n"]}"#)
     }
 
-    func testApproveSimilarApprovesAndGrantsTheSameToolForTheSameApp() async throws {
+    func testApproveSimilarCannotGrantOtherKeyboardShortcuts() async throws {
         let controller = ActionApprovalController()
         defer { controller.cancelPending() }
         let server = UUID()
@@ -136,11 +136,10 @@ final class ActionApprovalControllerTests: XCTestCase {
         controller.approveSimilar(requestID: first.id)
         let decision = await task.value
         XCTAssertEqual(decision, .approve)
-        XCTAssertEqual(controller.grants.count, 1)
+        XCTAssertTrue(controller.grants.isEmpty)
 
         let again = appRequest("press_shortcut", app: "the Notes app", serverID: server)
-        XCTAssertTrue(controller.isGranted(again.tool, argumentsJSON: #"{"app":"the Notes app","keys":["cmd","s"]}"#),
-                      "Different keys, same tool and app: covered.")
+        XCTAssertFalse(controller.isGranted(again.tool, argumentsJSON: #"{"app":"the Notes app","keys":["cmd","s"]}"#))
         XCTAssertFalse(controller.isGranted(again.tool, argumentsJSON: #"{"app":"Pages","keys":["cmd","s"]}"#), "Another app is not covered.")
         let otherTool = appRequest("open_app", app: "Notes", serverID: server)
         XCTAssertFalse(controller.isGranted(otherTool.tool, argumentsJSON: #"{"name":"Notes"}"#), "Another tool is not covered.")

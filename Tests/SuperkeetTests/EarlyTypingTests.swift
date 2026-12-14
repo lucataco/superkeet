@@ -115,7 +115,7 @@ final class EarlyTypingHandoffTests: XCTestCase {
         if case .finished = controller.phase {} else { XCTFail("Expected success, got \(controller.phase)") }
     }
 
-    func testAFailedEarlyTypingStepIsTypedInFull() async throws {
+    func testAFailedEarlyTypingStepIsNeverReplayed() async throws {
         let step = SpeculativeStep(index: 0, clause: "type hello in Notes", action: .typeText(app: "Notes", text: "hello"), sequence: 2)
         let failed = SpeculativeStepRun(step: step, outcome: Task { .failure(NativeOpenActionError.appNotRunning("Notes")) })
         let router = AgentSessionControllerTests.FakeRouter(specs: [])
@@ -129,7 +129,7 @@ final class EarlyTypingHandoffTests: XCTestCase {
         controller.handleCommand("type hello world in Notes.", handoff: SpeculativeHandoff(steps: [failed]))
         let deadline = Date().addingTimeInterval(5)
         while controller.phase.isActive && Date() < deadline { try? await Task.sleep(nanoseconds: 10_000_000) }
-        XCTAssertEqual(router.executed, ["type_text"])
-        XCTAssertTrue(router.arguments.first?.contains("hello world") ?? false, "Nothing was typed early, so all of it is typed now.")
+        XCTAssertTrue(router.executed.isEmpty)
+        guard case .failed = controller.phase else { return XCTFail("Expected failure") }
     }
 }

@@ -148,7 +148,7 @@ struct ActionsTabView: View {
                 } header: {
                     Text("Action Log")
                 } footer: {
-                    Text("Audit entries are stored locally at action-audit.log. Sensitive-looking argument fields are redacted.")
+                    Text("The local action log keeps tool names, app names, timing, text lengths and outcomes. It omits dictated text and tool output.")
                 }
             }
             .formStyle(.grouped)
@@ -162,7 +162,11 @@ struct ActionsTabView: View {
         }
         .onAppear { loadAudit() }
         .onChange(of: settings.actionsEnabled) { _, enabled in
-            guard enabled else { return }
+            guard enabled else {
+                ListeningSessionController.shared.stopAll()
+                Task { await manager.disconnectAll() }
+                return
+            }
             Task {
                 await SpeculativeLaunchCoordinator.shared.prepare()
                 await manager.connectEnabledServersIfNeeded()
@@ -312,8 +316,12 @@ struct ActionsTabView: View {
             get: { server.enabled },
             set: { enabled in
                 store.setEnabled(enabled, for: server.id)
-                guard enabled, settings.actionsEnabled, !manager.state(for: server.id).isConnected else { return }
-                Task { await manager.connect(server) }
+                guard let saved = store.servers.first(where: { $0.id == server.id }), saved.enabled == enabled else { return }
+                if !enabled {
+                    Task { await manager.disconnect(server.id) }
+                } else if settings.actionsEnabled {
+                    Task { await manager.connectIfNeeded(saved) }
+                }
             }
         )
     }
@@ -334,6 +342,12 @@ struct ActionsTabView: View {
         if let message = store.errorMessage {
             store.clearError()
             return message
+        }
+        if draft.id != nil {
+            Task {
+                await manager.disconnect(configuration.id)
+                if settings.actionsEnabled, configuration.enabled { await manager.connectIfNeeded(configuration) }
+            }
         }
         return nil
     }

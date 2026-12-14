@@ -13,6 +13,7 @@ enum MCPConnectionError: LocalizedError {
     case commandNotFound(String)
     case launchFailed(String)
     case timedOut
+    case inventoryTimedOut
     case notConnected
     case toolReportedError(String)
     case toolFailed(String)
@@ -25,6 +26,8 @@ enum MCPConnectionError: LocalizedError {
             return "Could not launch the MCP server. \(detail)"
         case .timedOut:
             return "The MCP server did not finish its handshake in time."
+        case .inventoryTimedOut:
+            return "The MCP server did not finish listing its tools in time."
         case .notConnected:
             return "The MCP server is not connected."
         case .toolReportedError(let detail):
@@ -64,6 +67,14 @@ final class MCPClientManager: ObservableObject, ActionMCPManaging {
     private var configStore: MCPServerConfigStore { injectedConfigStore ?? .shared }
     private var connections: [UUID: Connection] = [:]
     private var connectionGenerations: [UUID: UUID] = [:]
+    private struct Attempt {
+        let server: MCPServerConfiguration
+        let generation: UUID
+        let task: Task<Void, Never>
+    }
+
+    private var attempts: [UUID: Attempt] = [:]
+    private var retryAfter: [UUID: (server: MCPServerConfiguration, deadline: ContinuousClock.Instant)] = [:]
     private let connector: (@MainActor (MCPServerConfiguration, UUID) async throws -> Connection)?
     private let toolLoader: (@MainActor (MCPServerConfiguration, Connection, UUID) async throws -> [MCPToolDescriptor])?
     private let connectTimeoutSeconds: Double = 60
@@ -76,6 +87,10 @@ final class MCPClientManager: ObservableObject, ActionMCPManaging {
         self.injectedConfigStore = configStore
         self.connector = connector
         self.toolLoader = toolLoader
+    }
+
+    func connectionGeneration(for id: UUID) -> UUID? {
+        connectionGenerations[id]
     }
 
     func state(for id: UUID) -> ConnectionState {
@@ -95,17 +110,33 @@ final class MCPClientManager: ObservableObject, ActionMCPManaging {
     }
 
     func connectAllEnabled() async {
-        for server in configStore.enabledServers {
-            await connect(server)
-        }
+        guard !Task.isCancelled else { return }
+        let pending = configStore.enabledServers.map { beginConnection($0) }
+        for attempt in pending { await attempt.task.value }
     }
 
     func connectEnabledServersIfNeeded(settings: AppSettings = .shared) async {
-        guard settings.actionsEnabled else { return }
-        for server in configStore.enabledServers {
-            guard case .disconnected = state(for: server.id) else { continue }
-            await connect(server)
-        }
+        guard settings.actionsEnabled, !Task.isCancelled else { return }
+        let pending = configStore.enabledServers.compactMap { connectionIfNeeded($0) }
+        for attempt in pending { await attempt.task.value }
+    }
+
+    func isConnected(to server: MCPServerConfiguration) -> Bool {
+        state(for: server.id).isConnected && connections[server.id]?.server == server
+    }
+
+    private func connectionIfNeeded(_ server: MCPServerConfiguration) -> Attempt? {
+        if let pending = attempts[server.id], pending.server == server { return pending }
+        if isConnected(to: server) { return nil }
+        if let retry = retryAfter[server.id], retry.server == server, retry.deadline > .now { return nil }
+        return beginConnection(server)
+    }
+
+    /// Automatic callers share the manager's attempt. Cancelling one waiter must not
+    /// tear down a handshake still needed by another command or by Settings.
+    func connectIfNeeded(_ server: MCPServerConfiguration) async {
+        guard !Task.isCancelled, configStore.enabledServers.contains(server) else { return }
+        await connectionIfNeeded(server)?.task.value
     }
 
     func disconnectAll() async {
@@ -117,16 +148,32 @@ final class MCPClientManager: ObservableObject, ActionMCPManaging {
     func connect(_ server: MCPServerConfiguration) async {
         dispatchPrecondition(condition: .onQueue(.main))
         guard !Task.isCancelled else { return }
-        let generation = UUID()
-        connectionGenerations[server.id] = generation
+        let attempt = beginConnection(server)
         await withTaskCancellationHandler {
-            await connect(server, generation: generation)
+            await attempt.task.value
         } onCancel: {
+            attempt.task.cancel()
             Task { @MainActor [weak self] in
-                guard let self, self.connectionGenerations[server.id] == generation else { return }
+                guard let self, self.connectionGenerations[server.id] == attempt.generation else { return }
                 await self.disconnect(server.id)
             }
         }
+    }
+
+    private func beginConnection(_ server: MCPServerConfiguration) -> Attempt {
+        let generation = UUID()
+        attempts[server.id]?.task.cancel()
+        retryAfter[server.id] = nil
+        connectionGenerations[server.id] = generation
+        states[server.id] = .connecting
+        toolsByServer[server.id] = nil
+        let task = Task { @MainActor in
+            await connect(server, generation: generation)
+            if attempts[server.id]?.generation == generation { attempts[server.id] = nil }
+        }
+        let attempt = Attempt(server: server, generation: generation, task: task)
+        attempts[server.id] = attempt
+        return attempt
     }
 
     private func connect(_ server: MCPServerConfiguration, generation: UUID) async {
@@ -152,7 +199,9 @@ final class MCPClientManager: ObservableObject, ActionMCPManaging {
             if let toolLoader {
                 tools = try await toolLoader(server, connection, generation)
             } else {
-                tools = try await loadTools(server, client: connection.client)
+                tools = try await AsyncTimeout.run(seconds: 10, timeoutError: MCPConnectionError.inventoryTimedOut) { [self] in
+                    try await loadTools(server, client: connection.client)
+                }
             }
             guard connectionGenerations[server.id] == generation, connections[server.id] === connection,
                   !Task.isCancelled else { return }
@@ -169,6 +218,7 @@ final class MCPClientManager: ObservableObject, ActionMCPManaging {
             connectionGenerations[server.id] = nil
             if Task.isCancelled || ActionErrorHandling.isCancellation(error) { return }
             toolsByServer[server.id] = nil
+            retryAfter[server.id] = (server, .now + .seconds(10))
             states[server.id] = .failed(combined)
             mcpLog.error("MCP connect failed for \(server.trimmedName, privacy: .public): \(message, privacy: .public)")
         }
@@ -176,6 +226,8 @@ final class MCPClientManager: ObservableObject, ActionMCPManaging {
 
     func disconnect(_ id: UUID) async {
         dispatchPrecondition(condition: .onQueue(.main))
+        attempts.removeValue(forKey: id)?.task.cancel()
+        retryAfter[id] = nil
         connectionGenerations[id] = nil
         await disconnectConnection(id)
     }
@@ -199,22 +251,13 @@ final class MCPClientManager: ObservableObject, ActionMCPManaging {
             let context = try await connection.client.send(CallTool.request(.init(name: toolName, arguments: arguments)))
             let result = try await context.value
             try Task.checkCancellation()
-            let text = Self.summarize(result.content)
             if result.isError == true {
-                throw MCPConnectionError.toolReportedError(text)
+                throw MCPConnectionError.toolReportedError(Self.summarize(result.content))
             }
-            if structured {
-                guard let content = result.structuredContent else { return text }
-                let data = try JSONEncoder().encode(content)
-                guard data.count <= ActionJSON.maximumStructuredResultBytes else {
-                    throw MCPConnectionError.toolFailed("The structured result exceeds 1 MB; narrow the observation.")
-                }
-                guard let json = String(data: data, encoding: .utf8) else {
-                    throw MCPConnectionError.toolFailed("The structured result is not valid UTF-8.")
-                }
-                return json
+            if structured, let content = result.structuredContent {
+                return try await Self.encodeObservation(content)
             }
-            return text
+            return Self.summarize(result.content)
         } catch let error as MCPConnectionError {
             throw error
         } catch {
@@ -223,12 +266,24 @@ final class MCPClientManager: ObservableObject, ActionMCPManaging {
         }
     }
 
+    nonisolated private static func encodeObservation(_ content: Value) async throws -> String {
+        try Task.checkCancellation()
+        let data = try JSONEncoder().encode(content)
+        guard data.count <= ActionJSON.maximumStructuredResultBytes else {
+            throw MCPConnectionError.toolFailed("The structured result exceeds 1 MB; narrow the observation.")
+        }
+        guard let json = String(data: data, encoding: .utf8) else {
+            throw MCPConnectionError.toolFailed("The structured result is not valid UTF-8.")
+        }
+        return json
+    }
+
     static func decodeArguments(_ json: String) -> [String: Value]? {
         guard !json.isEmpty, let data = json.data(using: .utf8) else { return nil }
         return try? JSONDecoder().decode([String: Value].self, from: data)
     }
 
-    static func encodeSchema(_ schema: Value) -> String {
+    nonisolated static func encodeSchema(_ schema: Value) -> String {
         guard let data = try? JSONEncoder().encode(schema),
               let string = String(data: data, encoding: .utf8) else {
             return "{}"
@@ -337,7 +392,7 @@ final class MCPClientManager: ObservableObject, ActionMCPManaging {
         return connection
     }
 
-    private func loadTools(_ server: MCPServerConfiguration, client: MCP.Client) async throws -> [MCPToolDescriptor] {
+    nonisolated private func loadTools(_ server: MCPServerConfiguration, client: MCP.Client) async throws -> [MCPToolDescriptor] {
         var descriptors: [MCPToolDescriptor] = []
         var cursor: String?
         while true {
@@ -373,6 +428,8 @@ final class MCPClientManager: ObservableObject, ActionMCPManaging {
         dispatchPrecondition(condition: .onQueue(.main))
         guard connectionGenerations[serverID] == generation, let connection = connections.removeValue(forKey: serverID) else { return }
         connectionGenerations[serverID] = nil
+        attempts.removeValue(forKey: serverID)?.task.cancel()
+        retryAfter[serverID] = (connection.server, .now + .seconds(10))
         states[serverID] = .failed("The MCP server exited (code \(status)).")
         toolsByServer[serverID] = nil
         connection.cleanup()

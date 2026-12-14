@@ -220,6 +220,12 @@ struct AppResolver: Sendable {
         return result.trimmingCharacters(in: edges)
     }
 
+    /// A correction must identify the replacement exactly, including known aliases.
+    static func matchesInstalledName(_ spoken: String, url: URL) -> Bool {
+        let expected = aliases[normalizedName(spoken)]?.name ?? spoken
+        return !matchKey(expected).isEmpty && matchKey(expected) == matchKey(url.deletingPathExtension().lastPathComponent)
+    }
+
     static func matchKey(_ name: String) -> String {
         String(normalizedName(insertingWordBreaks(name)).filter { !$0.isWhitespace })
     }

@@ -24,12 +24,15 @@ final class ActionHUDWindowController {
         /// The command ended in an answer from the planner rather than an action.
         var hasReply = false
 
-        var isShown: Bool { hasPendingApproval || hasPendingPlan || phase.showsHUD || hasSpeculativeActivity || isListening }
+        var typingFollowUp = false
+        var guidance = ShowMeController.State.idle
 
-        var wantsKeyboard: Bool { hasPendingApproval || hasPendingPlan }
+        var isShown: Bool { guidance != .idle || hasPendingApproval || hasPendingPlan || phase.showsHUD || hasSpeculativeActivity || isListening }
+
+        var wantsKeyboard: Bool { guidance == .entry || typingFollowUp || hasPendingApproval || hasPendingPlan }
 
         var autoHideAction: AutoHideAction? {
-            guard !wantsKeyboard else { return nil }
+            guard guidance == .idle, !wantsKeyboard else { return nil }
             switch phase {
             case .finished: return isListening ? .dismissOutcome : .hide
             case .failed: return compact && isListening ? .dismissOutcome : nil
@@ -53,6 +56,7 @@ final class ActionHUDWindowController {
         var hasQueuedCommands: Bool
     }
 
+    private let highlights = ShowMeOverlay()
     private var panel: NSPanel?
     private var cancellables: Set<AnyCancellable> = []
     private var autoHideWorkItem: DispatchWorkItem?
@@ -82,10 +86,11 @@ final class ActionHUDWindowController {
             ActionApprovalController.shared.$pending,
             ActionApprovalController.shared.$pendingPlan,
             AgentSessionController.shared.$phase,
-            liveInputs
+            liveInputs.combineLatest(AgentSessionController.shared.guidance.$state, AgentSessionController.shared.guidance.$typingFollowUp)
         )
-        .map { pending, plan, phase, live in
-            Visibility(
+        .map { pending, plan, phase, pair in
+            let (live, guidance, typingFollowUp) = pair
+            return Visibility(
                 hasPendingApproval: pending != nil,
                 hasPendingPlan: plan != nil,
                 phase: phase,
@@ -93,7 +98,9 @@ final class ActionHUDWindowController {
                 isListening: live.isListening,
                 hasQueuedCommands: live.hasQueuedCommands,
                 compact: AppSettings.shared.actionHUDCompactPill,
-                hasReply: !AgentSessionController.shared.checklist.replies.isEmpty
+                hasReply: !AgentSessionController.shared.checklist.replies.isEmpty,
+                typingFollowUp: typingFollowUp,
+                guidance: guidance
             )
         }
         .removeDuplicates()
@@ -111,6 +118,11 @@ final class ActionHUDWindowController {
         .sink { [weak self] _ in self?.resizeIfShown() }
         .store(in: &cancellables)
 
+        AgentSessionController.shared.guidance.$hint
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.resizeIfShown() }
+            .store(in: &cancellables)
+
         let pill = ActionPillModel.shared
         pill.start()
         pill.$presentation
@@ -126,7 +138,9 @@ final class ActionHUDWindowController {
             .removeDuplicates()
             .filter { $0 }
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.dismissFailureForNewSpeech() }
+            .sink { [weak self] _ in
+                self?.dismissFailureForNewSpeech()
+            }
             .store(in: &cancellables)
     }
 
@@ -139,6 +153,12 @@ final class ActionHUDWindowController {
     private func update(_ visibility: Visibility) {
         let previous = self.visibility
         self.visibility = visibility
+        if previous.guidance != visibility.guidance {
+            if (previous.guidance == .idle) != (visibility.guidance == .idle) {
+                HotkeyManager.shared.noteGuidanceActive(visibility.guidance != .idle)
+            }
+            highlights.update(visibility.guidance.controls)
+        }
         autoHideWorkItem?.cancel()
         autoHideWorkItem = nil
 
@@ -236,7 +256,7 @@ final class ActionHUDWindowController {
         let clearance = Self.recordingOverlayClearance(
             isRecording: settings.isRecording, style: settings.overlayAnimationStyle
         )
-        let isPill = ActionPillModel.shared.presentation.isPill
+        let isPill = visibility.guidance == .idle && ActionPillModel.shared.presentation.isPill
         panel.isMovableByWindowBackground = !isPill
         if isPill {
             let metrics = OverlayGeometry.notchMetrics(
@@ -252,8 +272,10 @@ final class ActionHUDWindowController {
             return
         }
         let x = visible.midX - size.width / 2
-        let y = visible.maxY - size.height - 12 - clearance
-        panel.setFrameOrigin(NSPoint(x: x, y: y))
+        let top = NSPoint(x: x, y: visible.maxY - size.height - 12 - clearance)
+        let frame = NSRect(origin: top, size: size)
+        let overlaps = highlights.frames.contains { $0.intersects(frame) }
+        panel.setFrameOrigin(overlaps ? NSPoint(x: x, y: visible.minY + 12) : top)
     }
 
     static func recordingOverlayClearance(isRecording: Bool, style: OverlayAnimationStyle) -> CGFloat {

@@ -41,6 +41,24 @@ final class DriverSessionRecoveryTests: XCTestCase {
         XCTAssertEqual(calls.value[0].3, calls.value[2].3)
     }
 
+    func testRecoveryCannotExceedTheCommandBudget() async throws {
+        let calls = OSAllocatedUnfairLockBox<[String]>([])
+        let router = ActionToolRouter(callTool: { _, name, _, _ in
+            calls.mutate { $0.append(name) }
+            if name == "start_session" { return "revived" }
+            throw MCPConnectionError.toolReportedError("session 'sk-test' has ended")
+        })
+        let budget = AgentSessionController.StepBudget(limit: 2)
+        try budget.reserve()
+        do {
+            _ = try await ActionDispatch.$budget.withValue(budget) {
+                try await router.execute(spec: spec(), argumentsJSON: "{}")
+            }
+            XCTFail("Retry exceeded budget")
+        } catch ActionExecutionError.stepBudgetExceeded { }
+        XCTAssertEqual(calls.value, ["get_window_state", "start_session"])
+    }
+
     func testRetryAndRevivalFailuresStopWithoutLooping() async {
         for failRevival in [false, true] {
             let calls = OSAllocatedUnfairLockBox<[String]>([])

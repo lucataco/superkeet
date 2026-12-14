@@ -49,7 +49,12 @@ extension SpeculativeLaunching {
 
 @MainActor
 final class SpeculativeLaunchCoordinator: ObservableObject, SpeculativeLaunching {
-    static let shared = SpeculativeLaunchCoordinator()
+    static let shared = SpeculativeLaunchCoordinator(
+        runIsActive: { AgentSessionController.shared.isRunning || AgentSessionController.shared.guidance.state != .idle },
+        prepareReading: { AgentSessionController.shared.prepareReading($0) },
+        interrupt: { AgentSessionController.shared.interrupt() },
+        guidanceGeneration: { AgentSessionController.shared.guidance.generation }
+    )
 
     struct Listening: Equatable {
         let sessionID: String
@@ -97,12 +102,17 @@ final class SpeculativeLaunchCoordinator: ObservableObject, SpeculativeLaunching
         var detector: SpeculativeIntentDetector
         var stepDetector: SpeculativeStepDetector
         var policy: ActionApprovalPolicy
+        var reading: SpeculativeReading?
+        var guidanceGeneration: UUID?
+        var interrupted = false
+        var triedReading = false
         var listener: Task<Void, Never>?
         var trailingTimer: Task<Void, Never>?
         var launch: Task<Result<NativeLaunchedApp, Error>, Never>?
         var steps: [RunningStep] = []
         var waitingForRun = false
         var held = false
+        var budget: AgentSessionController.StepBudget?
 
         init(id: String, detector: SpeculativeIntentDetector, stepDetector: SpeculativeStepDetector, policy: ActionApprovalPolicy) {
             self.id = id
@@ -113,6 +123,9 @@ final class SpeculativeLaunchCoordinator: ObservableObject, SpeculativeLaunching
     }
 
     private let settings: AppSettings
+    private let interrupt: @MainActor () -> Void
+    private let guidanceGeneration: @MainActor () -> UUID?
+    private let prepareReading: @MainActor (String) -> SpeculativeReading?
     private let source: (any PartialTranscriptSource)?
     private let inventory: InstalledAppInventory
     private let launcher: any NativeAppLaunching
@@ -139,8 +152,14 @@ final class SpeculativeLaunchCoordinator: ObservableObject, SpeculativeLaunching
         audit: ActionAuditStore = .shared,
         stabilityThreshold: Int = 1,
         ticks: AnyPublisher<EngineTick, Never>? = nil,
+        prepareReading: @escaping @MainActor (String) -> SpeculativeReading? = { _ in nil },
+        interrupt: @escaping @MainActor () -> Void = {},
+        guidanceGeneration: @escaping @MainActor () -> UUID? = { nil },
         now: (@MainActor () -> Date)? = nil
     ) {
+        self.interrupt = interrupt
+        self.guidanceGeneration = guidanceGeneration
+        self.prepareReading = prepareReading
         self.now = now ?? { Date() }
         self.settings = settings
         self.source = source
@@ -219,6 +238,14 @@ final class SpeculativeLaunchCoordinator: ObservableObject, SpeculativeLaunching
                 }
                 for await partial in partials {
                     guard self.session === session else { break }
+                    if self.listening?.transcript != partial.text {
+                        session.reading?.task.cancel()
+                        session.reading = nil
+                        session.triedReading = false
+                    }
+                    if session.guidanceGeneration == nil, !partial.text.isEmpty {
+                        session.guidanceGeneration = self.guidanceGeneration()
+                    }
                     self.listening?.transcript = partial.text
                     guard self.isEnabled, self.mayRunEarly(session) else { continue }
                     if let commit = session.detector.observe(partial), session.stepDetector.handled == 0,
@@ -251,6 +278,7 @@ final class SpeculativeLaunchCoordinator: ObservableObject, SpeculativeLaunching
         guard let session, session.id == sessionID else { return nil }
         self.session = nil
         source?.stop()
+        session.reading?.task.cancel()
         session.listener?.cancel()
         session.trailingTimer?.cancel()
         activity = nil
@@ -265,9 +293,12 @@ final class SpeculativeLaunchCoordinator: ObservableObject, SpeculativeLaunching
         dispatchPrecondition(condition: .onQueue(.main))
         guard let session, session.id == sessionID else { return nil }
         let steps = session.steps.map { SpeculativeStepRun(step: $0.step, outcome: $0.task) }
+        let reading = session.reading
+        session.reading = nil
         let launch = take(sessionID: sessionID)
-        guard launch != nil || !steps.isEmpty else { return nil }
-        return SpeculativeHandoff(launch: launch, steps: steps)
+        let handoff = SpeculativeHandoff(launch: launch, steps: steps, budget: session.budget,
+                                         reading: reading, guidanceGeneration: session.guidanceGeneration)
+        return handoff.isEmpty ? nil : handoff
     }
 
     private func makeSession(id: String) -> Session {
@@ -275,7 +306,9 @@ final class SpeculativeLaunchCoordinator: ObservableObject, SpeculativeLaunching
         let policy = settings.actionApprovalPolicy
         let stepDetector = SpeculativeStepDetector(environment: .init(
             resolveApp: environment.resolveApp, isRunning: environment.isRunning,
-            allows: { SpeculativeStepDetector.allows($0, policy: policy) },
+            allows: { [settings] action in
+                Self.enabled(action, settings: settings) && SpeculativeStepDetector.allows(action, policy: policy)
+            },
             installedNames: environment.installedNames
         ), currentApp: carriedApp(), stabilityThreshold: stabilityThreshold)
         let detector = SpeculativeIntentDetector(environment: environment, stabilityThreshold: stabilityThreshold)
@@ -288,10 +321,29 @@ final class SpeculativeLaunchCoordinator: ObservableObject, SpeculativeLaunching
 
     private func hear(_ tick: EngineTick) {
         dispatchPrecondition(condition: .onQueue(.main))
-        guard let session, isCurrentTake(tick, of: session), isEnabled, mayRunEarly(session) else { return }
+        guard let session, isCurrentTake(tick, of: session), settings.actionsEnabled else { return }
+        // An interruption can only cancel work. Wait for a complete, current phrase
+        // and never execute a replacement or a press from an interim transcript.
+        if !session.interrupted, tick.textIsCurrent, tick.trailingSilence >= TrailingPolicy.minimumSilence,
+           let text = listening?.transcript, ActionSteering.parse(text)?.interrupts == true {
+            session.interrupted = true
+            session.held = true
+            session.trailingTimer?.cancel()
+            session.reading?.task.cancel()
+            session.launch?.cancel()
+            session.steps.forEach { $0.task.cancel() }
+            interrupt()
+            return
+        }
+        guard isEnabled, mayRunEarly(session) else { return }
         for step in session.stepDetector.observe(tick) {
             speculativeLog.info("The sentence ended in \(String(describing: tick.trailingSilence), privacy: .public) of silence; running its last clause before the speaker stops")
             run(step, in: session)
+        }
+        if !session.triedReading, session.launch == nil, session.steps.isEmpty, tick.textIsCurrent,
+           tick.trailingSilence >= TrailingPolicy.minimumSilence, let text = listening?.transcript, !text.isEmpty {
+            session.triedReading = true
+            session.reading = prepareReading(text)
         }
         scheduleTrailingCommit(in: session)
     }
@@ -311,10 +363,13 @@ final class SpeculativeLaunchCoordinator: ObservableObject, SpeculativeLaunching
             }
             return true
         }
+        session.reading?.task.cancel()
+        session.reading = nil
         if session.launch == nil, session.steps.isEmpty {
             session.waitingForRun = true
         } else {
             session.held = true
+            session.launch?.cancel()
             session.steps.forEach { $0.task.cancel() }
         }
         return false
@@ -346,27 +401,59 @@ final class SpeculativeLaunchCoordinator: ObservableObject, SpeculativeLaunching
         }
     }
 
+    private func budget(for session: Session) -> AgentSessionController.StepBudget {
+        if let budget = session.budget { return budget }
+        let budget = AgentSessionController.StepBudget(settings: settings)
+        session.budget = budget
+        return budget
+    }
+
+    private static func enabled(_ action: NativeOpenAction, settings: AppSettings) -> Bool {
+        switch action {
+        case .openApp: return true
+        case .openURL: return settings.earlyNavigationEnabled
+        case .typeText, .pressShortcut: return settings.earlyEditsEnabled
+        }
+    }
+
+    private func checkEarlyDispatch(_ action: NativeOpenAction, budget: AgentSessionController.StepBudget) throws {
+        try budget.checkControl()
+        guard isEnabled, Self.enabled(action, settings: settings), SpeculativeStepDetector.allows(action, policy: settings.actionApprovalPolicy) else {
+            throw ActionExecutionError.cancelled
+        }
+    }
+
     private func run(_ step: SpeculativeStep, in session: Session) {
         let previous = session.steps.last?.task
         let launch = session.launch
-        let executor = self.executor
-        let awaitWindow = self.awaitWindow
+        let budget = budget(for: session)
         setStepActivity(.running(step))
         speculativeLog.info("Speculative \(step.action.toolName, privacy: .public) for clause #\(step.index + 1) (partial #\(step.sequence))")
-        let task = Task { @MainActor [weak self] in
-            var launched: NativeLaunchedApp?
-            if let launch, case .success(let app) = await launch.value { launched = app }
-            if let previous { _ = await previous.value }
-            if step.action.actsInsideApp, let launched, !launched.windowReady {
-                _ = await awaitWindow(launched.processIdentifier)
-            }
+        let task = Task { @MainActor [self] in
             let outcome: Result<String, Error>
+            let launched: NativeLaunchedApp?
             do {
-                outcome = .success(try await executor.execute(step.action))
+                launched = try await launch?.value.get()
+                _ = try await previous?.value.get()
+            } catch {
+                if self.session === session { stepActivities.removeAll { $0.step == step } }
+                return Result<String, Error>.failure(error)
+            }
+            do {
+                try checkEarlyDispatch(step.action, budget: budget)
+                let output = try await budget.early(timeout: settings.actionTimeoutSeconds) { [self] in
+                    if step.action.actsInsideApp, let launched, !launched.windowReady,
+                       !(await awaitWindow(launched.processIdentifier)) {
+                        throw NativeOpenActionError.openFailed("The target window did not appear.")
+                    }
+                    try checkEarlyDispatch(step.action, budget: budget)
+                    return try await executor.execute(step.action)
+                }
+                outcome = .success(output)
             } catch {
                 outcome = .failure(error)
             }
-            self?.finishStep(step, outcome: outcome, session: session)
+            finishStep(step, outcome: outcome, session: session)
             return outcome
         }
         session.steps.append(Session.RunningStep(step: step, task: task))
@@ -376,13 +463,13 @@ final class SpeculativeLaunchCoordinator: ObservableObject, SpeculativeLaunching
         switch outcome {
         case .success(let output):
             let result = SpeculativeStepResult(step: step, output: output, failure: nil)
-            recordStep(step, outcome: "speculative", detail: output)
+            recordStep(step, outcome: "speculative", session: session)
             if self.session === session { setStepActivity(.done(result)) }
         case .failure(let error):
             let cancelled = ActionErrorHandling.isCancellation(error)
             let message = ActionErrorHandling.userFacingMessage(for: error)
             let result = SpeculativeStepResult(step: step, output: nil, failure: cancelled ? "cancelled" : message)
-            recordStep(step, outcome: cancelled ? "cancelled" : "failed", detail: cancelled ? nil : message)
+            recordStep(step, outcome: cancelled ? "cancelled" : "failed", session: session)
             if self.session === session {
                 if cancelled {
                     stepActivity = nil
@@ -394,7 +481,7 @@ final class SpeculativeLaunchCoordinator: ObservableObject, SpeculativeLaunching
         }
     }
 
-    private func recordStep(_ step: SpeculativeStep, outcome: String, detail: String?) {
+    private func recordStep(_ step: SpeculativeStep, outcome: String, session: Session) {
         guard settings.actionAuditEnabled else { return }
         audit.record(
             serverName: "superkeet",
@@ -402,7 +489,8 @@ final class SpeculativeLaunchCoordinator: ObservableObject, SpeculativeLaunching
             risk: step.action.spec.risk,
             argumentsJSON: (try? step.action.argumentsJSON()) ?? "{}",
             outcome: outcome,
-            detail: ["Ran while speaking (clause #\(step.index + 1), partial #\(step.sequence)).", detail].compactMap { $0 }.joined(separator: " ")
+            commandID: session.budget?.id,
+            clauseIndex: step.index
         )
     }
 
@@ -410,15 +498,18 @@ final class SpeculativeLaunchCoordinator: ObservableObject, SpeculativeLaunching
         let app = commit.action.app
         activity = .launching(app.name)
         speculativeLog.info("Speculative \(String(describing: commit.reason), privacy: .public) launch of \(app.name, privacy: .public)")
-        let launcher = self.launcher
-        session.launch = Task { @MainActor [weak self] in
+        let budget = budget(for: session)
+        session.launch = Task { @MainActor [self] in
             let outcome: Result<NativeLaunchedApp, Error>
             do {
-                outcome = .success(try await launcher.launch(applicationAt: app.url, awaitWindow: false))
+                outcome = .success(try await budget.early(timeout: settings.actionTimeoutSeconds) { [self] in
+                    try checkEarlyDispatch(.openApp(name: app.name), budget: budget)
+                    return try await launcher.launch(applicationAt: app.url, awaitWindow: false)
+                })
             } catch {
                 outcome = .failure(error)
             }
-            self?.finishLaunch(commit, outcome: outcome, session: session)
+            finishLaunch(commit, outcome: outcome, session: session)
             return outcome
         }
     }
@@ -427,17 +518,17 @@ final class SpeculativeLaunchCoordinator: ObservableObject, SpeculativeLaunching
         let app = commit.action.app
         switch outcome {
         case .success(let launched):
-            record(commit, outcome: "speculative", detail: launched.summary)
+            record(commit, outcome: "speculative", session: session)
             if self.session === session { activity = .launched(launched) }
         case .failure(let error):
             let cancelled = ActionErrorHandling.isCancellation(error)
             let message = ActionErrorHandling.userFacingMessage(for: error)
-            record(commit, outcome: cancelled ? "cancelled" : "failed", detail: cancelled ? nil : message)
+            record(commit, outcome: cancelled ? "cancelled" : "failed", session: session)
             if self.session === session { activity = cancelled ? nil : .failed(app.name, message) }
         }
     }
 
-    private func record(_ commit: SpeculativeCommit, outcome: String, detail: String?) {
+    private func record(_ commit: SpeculativeCommit, outcome: String, session: Session) {
         guard settings.actionAuditEnabled else { return }
         let arguments = (try? NativeOpenAction.openApp(name: commit.action.app.name).argumentsJSON()) ?? "{}"
         let reason: String
@@ -453,8 +544,9 @@ final class SpeculativeLaunchCoordinator: ObservableObject, SpeculativeLaunching
             risk: .mutating,
             argumentsJSON: arguments,
             outcome: outcome,
-            detail: ["Speculatively \(verb) while speaking (\(reason), partial #\(commit.sequence)).", detail]
-                .compactMap { $0 }.joined(separator: " ")
+            commandID: session.budget?.id,
+            clauseIndex: 0,
+            launchReason: "Speculatively \(verb) while speaking (\(reason), partial #\(commit.sequence))."
         )
     }
 
@@ -462,8 +554,10 @@ final class SpeculativeLaunchCoordinator: ObservableObject, SpeculativeLaunching
         guard let session else { return }
         self.session = nil
         source?.stop()
+        session.reading?.task.cancel()
         session.listener?.cancel()
         session.trailingTimer?.cancel()
+        session.launch?.cancel()
         session.steps.forEach { $0.task.cancel() }
         activity = nil
         stepActivity = nil

@@ -2,9 +2,9 @@ import XCTest
 @testable import Superkeet
 
 final class MCPToolRiskClassifierTests: XCTestCase {
-    func testReadOnlyHintWins() {
+    func testDestructiveHintWins() {
         let annotations = MCPToolAnnotations(readOnlyHint: true, destructiveHint: true)
-        XCTAssertEqual(MCPToolRiskClassifier.risk(for: annotations), .readOnly)
+        XCTAssertEqual(MCPToolRiskClassifier.risk(for: annotations), .destructive)
     }
 
     func testDestructiveHint() {

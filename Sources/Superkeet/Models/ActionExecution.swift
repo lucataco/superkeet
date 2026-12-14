@@ -8,6 +8,9 @@ struct ActionToolSpec: Identifiable, Equatable, Sendable {
     let description: String
     let risk: ActionToolRisk
     let inputSchemaJSON: String
+    var observedTarget: String?
+    var requiresReview = false
+    var connectionGeneration: UUID?
     var approvalExempt = false
     var requiresFreshObservation = false
     var compactObservation = false
@@ -47,6 +50,7 @@ enum ActionPlanEvent: Equatable {
 }
 
 enum ActionExecutionError: LocalizedError, Equatable {
+    case unsafeTarget(String)
     case unavailable
     case noTools
     case noMCPServersEnabled
@@ -61,6 +65,8 @@ enum ActionExecutionError: LocalizedError, Equatable {
 
     var errorDescription: String? {
         switch self {
+        case .unsafeTarget(let reason):
+            return reason
         case .unavailable:
             return "Actions Mode needs macOS 26 with Apple Intelligence enabled."
         case .noTools:
@@ -418,6 +424,7 @@ extension ActionPlanning {
 
 @MainActor
 protocol ActionRouting: AnyObject, Sendable {
+    func prepareTools(for intent: ActionIntent) async throws -> [ActionToolSpec]
     func prepareTools() async throws -> [ActionToolSpec]
     func execute(spec: ActionToolSpec, argumentsJSON: String) async throws -> String
     /// `dictated` means the arguments came straight from the user's words rather than the model.
@@ -427,6 +434,7 @@ protocol ActionRouting: AnyObject, Sendable {
 }
 
 extension ActionRouting {
+    func prepareTools(for intent: ActionIntent) async throws -> [ActionToolSpec] { try await prepareTools() }
     func execute(spec: ActionToolSpec, argumentsJSON: String, dictated: Bool) async throws -> String {
         try await execute(spec: spec, argumentsJSON: argumentsJSON)
     }

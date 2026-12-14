@@ -130,7 +130,10 @@ struct OnboardingView: View {
             readiness = AppReadiness.current()
         }
         .onChange(of: settings.actionsEnabled) { _, enabled in
-            guard enabled else { return }
+            guard enabled else {
+                ListeningSessionController.shared.stopAll()
+                return
+            }
             Task {
                 await SpeculativeLaunchCoordinator.shared.prepare()
                 await MCPClientManager.shared.connectEnabledServersIfNeeded()

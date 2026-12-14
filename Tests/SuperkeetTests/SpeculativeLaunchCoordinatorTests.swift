@@ -113,6 +113,86 @@ final class SpeculativeLaunchCoordinatorTests: XCTestCase {
         }
     }
 
+    func testInterruptDuringApprovalNeedsCurrentSpeechAndDoesNotExecuteCorrectionsEarly() async throws {
+        let fixture = await makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.auditFile) }
+        let ticks = PassthroughSubject<EngineTick, Never>()
+        let original = UUID()
+        var generation = original
+        var interruptions = 0
+        let coordinator = SpeculativeLaunchCoordinator(
+            source: fixture.source, inventory: fixture.inventory, launcher: fixture.launcher, runIsActive: { true },
+            audit: fixture.audit, ticks: ticks.eraseToAnyPublisher(), interrupt: { interruptions += 1 },
+            guidanceGeneration: { generation }
+        )
+        coordinator.begin(sessionID: "approval")
+        defer { coordinator.end(sessionID: "approval") }
+        await waitUntil { fixture.source.isListening }
+        let pause = EngineTick(sessionID: "approval", audio: .seconds(2), trailingSilence: .milliseconds(500), decoded: .seconds(2))
+        fixture.source.emit("type wait", sequence: 1)
+        await waitUntil { coordinator.listening?.transcript == "type wait" }
+        generation = UUID()
+        ticks.send(pause)
+        try await Task.sleep(for: .milliseconds(15))
+        XCTAssertEqual(interruptions, 0)
+        fixture.source.emit("wait", sequence: 2)
+        await waitUntil { coordinator.listening?.transcript == "wait" }
+        ticks.send(.init(sessionID: "old", audio: .seconds(2), trailingSilence: .milliseconds(500)))
+        ticks.send(.init(sessionID: "approval", audio: .seconds(2), trailingSilence: .milliseconds(500), decoded: .seconds(1)))
+        ticks.send(.init(sessionID: "approval", audio: .seconds(2), trailingSilence: .milliseconds(100)))
+        try await Task.sleep(for: .milliseconds(15))
+        XCTAssertEqual(interruptions, 0)
+        ticks.send(pause)
+        ticks.send(pause)
+        await waitUntil { interruptions == 1 }
+        fixture.source.emit("actually use Safari", sequence: 3, isFinal: true)
+        await waitUntil { coordinator.listening?.transcript == "actually use Safari" }
+        let handoff = try XCTUnwrap(coordinator.takeHandoff(sessionID: "approval"))
+        XCTAssertEqual(handoff.guidanceGeneration, original)
+        XCTAssertEqual(interruptions, 1)
+        XCTAssertTrue(fixture.launcher.launched.isEmpty)
+        XCTAssertTrue(handoff.steps.isEmpty)
+    }
+
+    func testOnlyCurrentSpeechDuringAPauseStartsOneReadingAndRevisionCancelsIt() async throws {
+        let fixture = await makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.auditFile) }
+        let ticks = PassthroughSubject<EngineTick, Never>()
+        var readings: [SpeculativeReading] = []
+        let coordinator = SpeculativeLaunchCoordinator(
+            source: fixture.source, inventory: fixture.inventory, launcher: fixture.launcher, runIsActive: { false },
+            audit: fixture.audit, ticks: ticks.eraseToAnyPublisher(), prepareReading: { text in
+                let reading = SpeculativeReading(clause: text, app: nil, pid: nil, revision: 0,
+                                                 routerID: ObjectIdentifier(fixture.launcher),
+                                                 task: Task { try? await Task.sleep(for: .seconds(30)); return nil })
+                readings.append(reading)
+                return reading
+            }
+        )
+        coordinator.begin(sessionID: "one")
+        defer { coordinator.end(sessionID: "one") }
+        await waitUntil { fixture.source.isListening }
+        fixture.source.emit("I need my notes", sequence: 1)
+        await waitUntil { coordinator.listening?.transcript == "I need my notes" }
+        ticks.send(.init(sessionID: "one", audio: .seconds(2), trailingSilence: .milliseconds(500), decoded: .seconds(1)))
+        ticks.send(.init(sessionID: "one", audio: .seconds(2), trailingSilence: .milliseconds(100)))
+        let pause = EngineTick(sessionID: "one", audio: .seconds(2), trailingSilence: .milliseconds(500), decoded: .seconds(2))
+        ticks.send(pause)
+        ticks.send(pause)
+        await waitUntil { !readings.isEmpty }
+        fixture.source.emit("I need my notes from yesterday", sequence: 2)
+        await waitUntil { coordinator.listening?.transcript == "I need my notes from yesterday" }
+        XCTAssertEqual(readings.count, 1)
+        XCTAssertTrue(try XCTUnwrap(readings.first).task.isCancelled)
+        ticks.send(pause)
+        await waitUntil { readings.count == 2 }
+        let handoff = try XCTUnwrap(coordinator.takeHandoff(sessionID: "one"))
+        defer { handoff.cancelSteps() }
+        XCTAssertEqual(handoff.reading?.clause, "I need my notes from yesterday")
+        XCTAssertEqual(handoff.reading?.task.isCancelled, false)
+        XCTAssertTrue(fixture.launcher.launched.isEmpty)
+    }
+
     private func speakNotesCommand(_ source: FakeSource) {
         source.emit("Open", sequence: 1)
         source.emit("Open the", sequence: 2)
@@ -367,7 +447,7 @@ final class SpeculativeLaunchCoordinatorTests: XCTestCase {
         XCTAssertTrue(fixture.launcher.launched.isEmpty)
     }
 
-    func testEndStopsListeningButLetsAnInFlightLaunchFinishAndBeAudited() async {
+    func testEndStopsListeningAndCancelsAnInFlightLaunch() async {
         let fixture = await makeFixture()
         defer { try? FileManager.default.removeItem(at: fixture.auditFile) }
         fixture.launcher.delay = .milliseconds(100)
@@ -384,7 +464,7 @@ final class SpeculativeLaunchCoordinatorTests: XCTestCase {
         XCTAssertNil(fixture.coordinator.take(sessionID: "s1"), "An ended session hands nothing over.")
 
         await waitUntil { !fixture.audit.entries().isEmpty }
-        XCTAssertEqual(fixture.audit.entries().map(\.outcome), ["speculative"], "The open request already reached macOS.")
+        XCTAssertEqual(fixture.audit.entries().map(\.outcome), ["cancelled"], "An outstanding macOS request cannot be assumed to have succeeded.")
         XCTAssertNil(fixture.coordinator.activity, "A finished launch does not revive the HUD after the session ended.")
         XCTAssertNil(fixture.coordinator.listening)
     }

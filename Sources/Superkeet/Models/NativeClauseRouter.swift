@@ -16,7 +16,7 @@ enum NativeClauseRouter {
                 resolved = .openURL(url: address, browser: nil)
             } else {
                 let isWebsite = target.range(of: #"\b(?:website|site|page)\z"#, options: [.regularExpression, .caseInsensitive]) != nil
-                guard isWebsite || context.currentApp == nil,
+                guard isWebsite,
                       let url = NativeOpenAction.luckySearchURL(for: target) else { return nil }
                 resolved = .openURL(url: url, browser: nil)
             }
@@ -67,6 +67,20 @@ enum NativeClauseRouter {
     private static func directAction(for clause: String, context: NativeClauseContext) -> NativeOpenAction? {
         let intent = HeuristicIntentExtractor.intent(for: clause)
         guard intent.scope != .activeTab else { return nil }
+        let request = CommandLeadIn.stripTrailing(intent.goal).trimmingCharacters(in: .punctuationCharacters)
+        let quitPrefix = "get out of "
+        if request.lowercased().hasPrefix(quitPrefix) {
+            let name = String(request.dropFirst(quitPrefix.count))
+            guard let url = context.resolveApp(name), context.isRunning(url),
+                  url.deletingPathExtension().lastPathComponent.caseInsensitiveCompare(name) == .orderedSame,
+                  let quit = KeyboardShortcut(keys: ["cmd", "q"]) else { return nil }
+            return .pressShortcut(app: url.deletingPathExtension().lastPathComponent, shortcut: quit)
+        }
+        for prefix in ["take me to ", "head over to "] where request.lowercased().hasPrefix(prefix) {
+            let address = String(request.dropFirst(prefix.count))
+            guard let url = webAddress(address) else { return nil }
+            return resolvingOpen(.openURL(url: url, browser: nil), context: context)
+        }
         if let action = NativeOpenAction.fastPath(for: intent) {
             switch action {
             case .openApp(let name):

@@ -136,7 +136,7 @@ final class SpeculativeStepDetectorTests: XCTestCase {
 
         var yolo = detector(policy: .autoApprove)
         let ran = feed(&yolo, ["Open Notes and create a new note and save it and type hello and"], launched: notesApp)[0]
-        XCTAssertEqual(ran.map(\.action.toolName), ["press_shortcut", "press_shortcut", "type_text"], "Just Do It runs ⌘S early too.")
+        XCTAssertEqual(ran.map(\.action.toolName), ["press_shortcut"], "Saving and dependent edits wait for the final transcript.")
     }
 
     func testAppsOpenedByStepsBecomeTheCurrentApp() throws {
@@ -441,7 +441,7 @@ final class SpeculativeStepDetectorTests: XCTestCase {
         XCTAssertTrue(SpeculativeStepDetector.allows(.openURL(url: search, browser: nil), policy: .readOnlyAuto))
         XCTAssertTrue(SpeculativeStepDetector.allows(.typeText(app: "Notes", text: "x"), policy: .readOnlyAuto))
         XCTAssertFalse(SpeculativeStepDetector.allows(.pressShortcut(app: "Notes", shortcut: commandS), policy: .readOnlyAuto))
-        XCTAssertTrue(SpeculativeStepDetector.allows(.pressShortcut(app: "Notes", shortcut: commandS), policy: .autoApprove))
+        XCTAssertFalse(SpeculativeStepDetector.allows(.pressShortcut(app: "Notes", shortcut: commandS), policy: .autoApprove))
         XCTAssertFalse(SpeculativeStepDetector.allows(.typeText(app: "Notes", text: "x"), policy: .alwaysAsk))
     }
 
@@ -480,12 +480,15 @@ final class SpeculativeStepExecutionTests: XCTestCase {
         }
     }
 
-    private nonisolated(unsafe) var saved: (actions: Bool, instant: Bool, audit: Bool, policy: ActionApprovalPolicy)?
+    private nonisolated(unsafe) var saved: (actions: Bool, instant: Bool, audit: Bool, policy: ActionApprovalPolicy, navigation: Bool, edits: Bool)?
 
     override func setUp() {
         super.setUp()
         let settings = AppSettings.shared
-        saved = (settings.actionsEnabled, settings.instantAppLaunchEnabled, settings.actionAuditEnabled, settings.actionApprovalPolicy)
+        saved = (settings.actionsEnabled, settings.instantAppLaunchEnabled, settings.actionAuditEnabled, settings.actionApprovalPolicy,
+                 settings.earlyNavigationEnabled, settings.earlyEditsEnabled)
+        settings.earlyNavigationEnabled = true
+        settings.earlyEditsEnabled = true
         settings.actionsEnabled = true
         settings.instantAppLaunchEnabled = true
         settings.actionAuditEnabled = true
@@ -497,6 +500,8 @@ final class SpeculativeStepExecutionTests: XCTestCase {
             AppSettings.shared.actionsEnabled = saved.actions
             AppSettings.shared.instantAppLaunchEnabled = saved.instant
             AppSettings.shared.actionAuditEnabled = saved.audit
+            AppSettings.shared.earlyNavigationEnabled = saved.navigation
+            AppSettings.shared.earlyEditsEnabled = saved.edits
             AppSettings.shared.actionApprovalPolicy = saved.policy
         }
         super.tearDown()
@@ -537,7 +542,10 @@ final class SpeculativeStepExecutionTests: XCTestCase {
         await waitUntil { launcher.launched.count == 1 }
         source.emit("Open Notes and create a new note and make", sequence: 3)
         source.emit("Open Notes and create a new note and make the title say hello and open Safari", sequence: 4)
-        await waitUntil { executor.executed.count == 3 }
+        await waitUntil {
+            guard case .done(let result)? = coordinator.stepActivity else { return false }
+            return result.step.index == 3
+        }
 
         let commandN = try XCTUnwrap(KeyboardShortcut(keys: ["cmd", "n"]))
         XCTAssertEqual(executor.executed, [.pressShortcut(app: "Notes", shortcut: commandN), .typeText(app: "Notes", text: "hello"), .openApp(name: "Safari")])
@@ -564,7 +572,9 @@ final class SpeculativeStepExecutionTests: XCTestCase {
         let entries = audit.entries()
         XCTAssertEqual(entries.map(\.toolName), ["open_app", "press_shortcut", "type_text", "open_app"])
         XCTAssertEqual(entries.map(\.outcome), ["speculative", "speculative", "speculative", "speculative"])
-        XCTAssertTrue(entries[1].detail?.contains("clause #2") ?? false)
+        XCTAssertEqual(entries[1].clauseIndex, 1)
+        XCTAssertNotNil(entries[0].commandID)
+        XCTAssertEqual(entries[0].commandID, entries[1].commandID)
         XCTAssertNotNil(entries[1].sinceCommandMs, "Latency counts from the recording start.")
     }
 
@@ -658,6 +668,73 @@ final class SpeculativeStepExecutionTests: XCTestCase {
     private func settle(_ coordinator: SpeculativeLaunchCoordinator, heard text: String) async {
         await waitUntil { coordinator.listening?.transcript == text }
         try? await Task.sleep(for: .milliseconds(100))
+    }
+
+    func testHandoffCannotResetTheBudgetAndPolicyIsRecheckedBeforeEarlyEdits() async throws {
+        let settings = AppSettings.shared
+        let original = settings.actionMaxSteps
+        defer { settings.actionMaxSteps = original }
+        for changePolicy in [false, true] {
+            settings.actionMaxSteps = changePolicy ? 12 : 1
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: file) }
+            let source = SpeculativeLaunchCoordinatorTests.FakeSource()
+            let launcher = SpeculativeLaunchCoordinatorTests.FakeLauncher()
+            launcher.delay = .milliseconds(120)
+            let executor = FakeExecutor()
+            let coordinator = await notesCoordinator(source: source, launcher: launcher, executor: executor,
+                                                     audit: ActionAuditStore(fileURL: file), runIsActive: { false })
+            coordinator.begin(sessionID: "test")
+            await waitUntil { source.isListening }
+            let command = "Open Notes and create a new note and type hello"
+            source.emit(changePolicy ? command : "Open Notes and", sequence: 1)
+            await waitUntil { !launcher.launched.isEmpty }
+            if changePolicy { settings.actionApprovalPolicy = .alwaysAsk }
+            let handoff = try XCTUnwrap(coordinator.takeHandoff(sessionID: "test"))
+            XCTAssertEqual(handoff.steps.count, changePolicy ? 1 : 0)
+            let router = AgentSessionControllerTests.FakeRouter(specs: [])
+            let controller = AgentSessionController(router: router, plannerFactory: { nil }, resolveApp: {
+                URL(fileURLWithPath: "/fixture/Applications/\($0).app")
+            })
+            controller.handleCommand(command, handoff: handoff)
+            await waitUntil { !controller.isRunning }
+            XCTAssertTrue(executor.executed.isEmpty)
+            XCTAssertTrue(router.executed.isEmpty)
+            XCTAssertEqual(controller.phase, changePolicy ? .cancelled : .failed(ActionExecutionError.stepBudgetExceeded.localizedDescription))
+        }
+    }
+
+    func testEarlyActionsRespectTheLimitAndStopAfterAFailedPrerequisite() async throws {
+        let settings = AppSettings.shared
+        let original = settings.actionMaxSteps
+        defer { settings.actionMaxSteps = original }
+        for limit in [1, 12] {
+            settings.actionMaxSteps = limit
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: file) }
+            let source = SpeculativeLaunchCoordinatorTests.FakeSource()
+            let launcher = SpeculativeLaunchCoordinatorTests.FakeLauncher()
+            let executor = FakeExecutor()
+            if limit > 1 { executor.failure = NativeOpenActionError.openFailed("New note failed") }
+            let coordinator = await notesCoordinator(source: source, launcher: launcher, executor: executor,
+                                                     audit: ActionAuditStore(fileURL: file), runIsActive: { false })
+            coordinator.begin(sessionID: "test")
+            await waitUntil { source.isListening }
+            let command = "Open Notes and create a new note and type project alpha and open Safari"
+            source.emit(command, sequence: 1)
+            await settle(coordinator, heard: command)
+            let handoff = try XCTUnwrap(coordinator.takeHandoff(sessionID: "test"))
+            let router = AgentSessionControllerTests.FakeRouter(specs: [])
+            let controller = AgentSessionController(router: router, plannerFactory: { nil }, resolveApp: {
+                URL(fileURLWithPath: "/fixture/Applications/\($0).app")
+            })
+            controller.handleCommand(command, handoff: handoff)
+            await waitUntil { !controller.isRunning }
+            XCTAssertEqual(launcher.launched.count, 1)
+            XCTAssertEqual(executor.executed.map(\.toolName), limit == 1 ? [] : ["press_shortcut"])
+            XCTAssertTrue(router.executed.isEmpty)
+            guard case .failed = controller.phase else { return XCTFail("Expected failure, got \(controller.phase)") }
+        }
     }
 
     func testAnAppTheStepDetectorOpenedIsNotLaunchedAgainByTheLaunchDetector() async throws {
@@ -779,7 +856,7 @@ final class SpeculativeStepExecutionTests: XCTestCase {
         XCTAssertEqual(executor.executed, [.typeText(app: "Notes", text: "hello")])
         let handoff = try XCTUnwrap(coordinator.takeHandoff(sessionID: "s1"))
         XCTAssertEqual(handoff.steps.map(\.step.index), [1])
-        let result = await try XCTUnwrap(handoff.steps.first).result()
+        let result = try await XCTUnwrap(handoff.steps.first).result()
         XCTAssertTrue(result.succeeded)
     }
 
@@ -836,7 +913,7 @@ final class SpeculativeStepExecutionTests: XCTestCase {
         XCTAssertEqual(router.executed, [])
     }
 
-    func testControllerSkipsClausesThatRanEarlyAndRerunsFailedOnes() async throws {
+    func testControllerSkipsClausesThatRanEarlyAndStopsOnFailedOnes() async throws {
         let notes = URL(fileURLWithPath: "/fixture/Applications/Notes.app")
         let commandN = try XCTUnwrap(KeyboardShortcut(keys: ["cmd", "n"]))
         let commit = SpeculativeCommit(action: .launch(SpeculativeApp(spokenName: "notes", url: notes)), clause: "open notes", sequence: 2, reason: .clauseBoundary)
@@ -866,14 +943,15 @@ final class SpeculativeStepExecutionTests: XCTestCase {
             while controller.phase.isActive && Date() < deadline { try? await Task.sleep(nanoseconds: 10_000_000) }
 
             if earlySucceeded {
+                guard case .finished = controller.phase else { return XCTFail("Expected success") }
                 XCTAssertEqual(router.executed, ["type_text"], "Open and ⌘N both happened while the user was speaking.")
                 XCTAssertTrue(controller.activityLog.contains("Pressed ⌘N in Notes while you were speaking"), "\(controller.activityLog)")
                 XCTAssertTrue(controller.activityLog.contains("Already done: Pressed ⌘N in Notes"), "\(controller.activityLog)")
             } else {
-                XCTAssertEqual(router.executed, ["press_shortcut", "type_text"], "A failed early step is simply done again.")
+                XCTAssertTrue(router.executed.isEmpty)
+                guard case .failed = controller.phase else { return XCTFail("Expected failure") }
                 XCTAssertTrue(controller.activityLog.contains { $0.hasPrefix("Couldn't press ⌘N in Notes early") }, "\(controller.activityLog)")
             }
-            if case .finished = controller.phase {} else { XCTFail("Expected success, got \(controller.phase)") }
         }
     }
 

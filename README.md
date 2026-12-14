@@ -20,6 +20,7 @@ All transcription runs on-device through NVIDIA's Parakeet TDT 0.6B model via ON
 - With auto-paste on, back-to-back dictations are joined with a space
 - Setup diagnostics for microphone access, engine presence, runtime directory, and daemon state
 - Optional **Actions Mode** that turns a spoken command into tool calls on local MCP servers, planned on-device and approved by you, or auto-approved if you choose
+- **Show Me** highlights a control in the current window. Say “Show me where to export” or choose **Show Me…** in the menu bar to type a label. The overlay lets clicks pass through.
 - **Instant app launch** in Actions Mode: “let's open Chrome and…” opens Chrome while you are still speaking, spotting the app name in the engine's own interim text (parakeet-cli 0.1.7) or, on older engines, Apple's on-device recogniser
 - **Loosely worded commands**: “I need the calculator” and “start a fresh document” are read by an on-device model (or a local Ollama decision model) and run as built-in actions, only on words you said
 - **Compact pill**: while Actions Mode listens, one line under the notch shows what you are saying and what just happened
@@ -283,7 +284,10 @@ Portuguese, where "um" is a word.
 - Actions Mode is off by default and plans on-device. Tool calls are approved
   by you, or auto-approved if you choose; destructive tools still require
   approval. MCP servers are local processes you configure; the action log is
-  local and redacts sensitive-looking fields.
+  local and keeps metadata about new calls without storing typed text, URLs,
+  plan summaries or raw tool output. Older entries remain until cleared or rotated.
+- **Stop All** or **Escape** stops Actions listening, pending approvals, queued
+  commands and active execution. Changes already sent to another app may remain.
 - There is no in-app auto-update channel.
 
 ## Troubleshooting

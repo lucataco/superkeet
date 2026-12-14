@@ -51,13 +51,29 @@ struct SpeculativeStepRun: Sendable {
     }
 }
 
+/// A classification is single-use and cannot dispatch. Only the final command resolves it.
+struct SpeculativeReading: Sendable {
+    let clause: String
+    let app: String?
+    let pid: Int32?
+    let revision: UInt64
+    let routerID: ObjectIdentifier
+    let task: Task<RoutedIntent?, Never>
+}
+
 struct SpeculativeHandoff: Sendable {
     var launch: SpeculativeLaunch?
     var steps: [SpeculativeStepRun] = []
+    var budget: AgentSessionController.StepBudget?
 
-    var isEmpty: Bool { launch == nil && steps.isEmpty }
+    var reading: SpeculativeReading?
+    var guidanceGeneration: UUID?
+
+    var isEmpty: Bool { launch == nil && steps.isEmpty && reading == nil && guidanceGeneration == nil }
 
     func cancelSteps() {
+        reading?.task.cancel()
+        launch?.outcome.cancel()
         steps.forEach { $0.outcome.cancel() }
     }
 }
@@ -214,6 +230,11 @@ struct SpeculativeStepDetector {
         guard partial.sequence > lastSequence else { return [] }
         lastSequence = partial.sequence
         guard !diverged else { return [] }
+        if ShowMeRequest.defersEarlyActions(partial.text) || ActionSteering.parse(partial.text) != nil {
+            trailing = nil
+            blocked = true
+            return []
+        }
         blocked = false
 
         let (text, movedOn) = CommandClauses.strippingTrailingConjunction(partial.text)
@@ -345,7 +366,7 @@ struct SpeculativeStepDetector {
     }
 
     static func allows(_ action: NativeOpenAction, policy: ActionApprovalPolicy) -> Bool {
-        !policy.requiresApproval(for: action.spec)
+        action.isApprovalExempt && !policy.requiresApproval(for: action.spec)
     }
 }
 

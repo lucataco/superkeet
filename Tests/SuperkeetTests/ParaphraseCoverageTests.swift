@@ -63,6 +63,7 @@ struct RegexParaphraseRouter: ParaphraseRouter {
         let context = NativeClauseContext(currentApp: currentApp, resolveApp: resolve, isRunning: { _ in true })
 
         let intent = HeuristicIntentExtractor.intent(for: trimmed)
+        if ActionSteering.parse(trimmed)?.interrupts == true { return ScoredRoute(tool: .none) }
         if let action = wholeCommandOpen(intent, context: context) {
             return scored(action, note: "whole-command open")
         }

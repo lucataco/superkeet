@@ -4,6 +4,7 @@ struct ActionHUDView: View {
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var approvals = ActionApprovalController.shared
     @ObservedObject private var agent = AgentSessionController.shared
+    @ObservedObject private var guide = AgentSessionController.shared.guidance
     @ObservedObject private var speculation = SpeculativeLaunchCoordinator.shared
     @ObservedObject private var session = ListeningSessionController.shared
     @ObservedObject private var pill = ActionPillModel.shared
@@ -14,11 +15,10 @@ struct ActionHUDView: View {
     static let sessionPrompt = "Go ahead, I’m listening."
 
     private enum Control {
-        case stopRun
+        case stopAll
         case dismissOutcome
-        case stopListening
 
-        var title: String { self == .dismissOutcome ? "Dismiss" : "Stop" }
+        var title: String { self == .dismissOutcome ? "Dismiss" : "Stop All" }
     }
 
     private var showsActionContent: Bool {
@@ -32,7 +32,7 @@ struct ActionHUDView: View {
     private var hasQuestion: Bool { approvals.pending != nil || approvals.pendingPlan != nil }
 
     var body: some View {
-        switch pill.presentation {
+        switch guide.state == .idle ? pill.presentation : .card {
         case .pill(let content):
             ActionPillView(
                 content: content,
@@ -47,43 +47,45 @@ struct ActionHUDView: View {
                 onCollapse: collapse
             ) {
                 content
+                if guide.state == .idle, settings.actionsEnabled, !agent.isRunning, !hasQuestion {
+                    Button {
+                        MenuBarManager.shared.showMe()
+                    } label: {
+                        Label("Show Me…", systemImage: "scope")
+                    }
+                    .help("Type a control to locate in the current window. This ends voice capture.")
+                } else if guide.state != .idle, isListening, !hasQuestion, !agent.isRunning {
+                    Button("Hide guidance") { guide.dismiss() }
+                }
             }
         }
     }
 
     private var collapse: (() -> Void)? {
-        guard pill.canCollapse else { return nil }
+        guard guide.state == .idle, pill.canCollapse else { return nil }
         return { pill.toggleExpanded() }
     }
 
-    /// The pill's stop square: stop the run, else stop listening, else put the result away.
     private var pillStop: (help: String, action: () -> Void)? {
-        if agent.phase.isActive { return ("Stop this command", { agent.cancel() }) }
-        if session.isActive {
-            return ("Stop listening (\(settings.commandHotkeyDisplayName) or Escape)", { session.end(dispatchPending: false) })
-        }
-        if agent.phase.isOutcome { return ("Dismiss", { agent.reset() }) }
-        return nil
+        guard let control else { return nil }
+        return (control == .stopAll ? "Stop all actions and listening (Escape)" : "Dismiss", performControl)
     }
 
     private var footer: String? {
-        guard isListening, showsActionContent else { return nil }
+        guard isListening, showsActionContent || guide.state != .idle else { return nil }
         let transcript = speculation.listening?.transcript ?? ""
         return "Listening: \(transcript.isEmpty ? listeningPlaceholder : transcript)"
     }
 
     private var control: Control? {
-        guard !hasQuestion else { return nil }
-        if agent.phase.isActive { return .stopRun }
-        if agent.phase.isOutcome { return .dismissOutcome }
-        return session.isActive ? .stopListening : nil
+        if agent.phase.isActive || isListening || hasQuestion { return .stopAll }
+        return agent.phase.isOutcome || guide.state != .idle ? .dismissOutcome : nil
     }
 
     private func performControl() {
         switch control {
-        case .stopRun: agent.cancel()
+        case .stopAll: session.stopAll()
         case .dismissOutcome: agent.reset()
-        case .stopListening: session.end(dispatchPending: false)
         case nil: break
         }
     }
@@ -94,28 +96,30 @@ struct ActionHUDView: View {
             title: title,
             subtitle: subtitle,
             button: control?.title,
-            buttonHelp: control == .stopListening ? "Stop listening (\(settings.commandHotkeyDisplayName) or Escape)" : nil
+            buttonHelp: pillStop?.help
         )
     }
 
     private var icon: ActionHUDHeader.Icon {
         if approvals.pendingPlan != nil { return .plan }
         if approvals.pending != nil { return .approval }
+        if guide.state != .idle { return .idle }
         if agent.phase.isActive { return .working }
         if isListening, !agent.phase.isOutcome { return .listening }
         switch agent.phase {
-        case .finished: return .done
+        case .finished: return agent.checklist.lines.isEmpty ? .idle : .done
         case .failed: return .failed
         default: return .idle
         }
     }
 
     private var title: String {
+        if guide.state != .idle, !hasQuestion { return guide.state.controls.count > 1 ? "Which one?" : "Show Me" }
         if approvals.pendingPlan != nil { return "Approve this plan?" }
         if approvals.pending != nil { return "Approval needed" }
         switch agent.phase {
         case .planning, .running: return "Working…"
-        case .finished: return "Done"
+        case .finished: return agent.checklist.lines.isEmpty ? "Reply" : "Done"
         case .failed: return agent.checklist.failureTitle
         default: break
         }
@@ -124,6 +128,7 @@ struct ActionHUDView: View {
     }
 
     private var subtitle: String? {
+        if guide.state != .idle { return guide.appName.isEmpty ? nil : guide.appName }
         if session.isActive, !agent.phase.showsHUD, !hasQuestion {
             let count = session.dispatchedCommands
             let commands = count == 0 ? "" : " · \(count) command\(count == 1 ? "" : "s") so far"
@@ -140,6 +145,8 @@ struct ActionHUDView: View {
             planContent(plan)
         } else if let pending = approvals.pending {
             approvalContent(pending)
+        } else if guide.state != .idle {
+            ShowMeView(guide: guide, reply: agent.submitGuidanceReply)
         } else if agent.phase.isActive {
             ActionHUDBody(
                 note: agent.liveMessage.isEmpty ? nil : .progress(agent.liveMessage),
@@ -283,7 +290,10 @@ struct ActionHUDView: View {
     }
 
     private func intentSummary(_ pending: ActionApprovalRequest) -> String {
-        ActionIntentFormatter.summary(toolName: pending.tool.toolName, argumentsJSON: pending.argumentsJSON)
+        if let label = pending.tool.observedTarget {
+            return "\(pending.tool.displayName) “\(label)”"
+        }
+        return ActionIntentFormatter.summary(toolName: pending.tool.toolName, argumentsJSON: pending.argumentsJSON)
             ?? "Run \(pending.tool.displayName)"
     }
 

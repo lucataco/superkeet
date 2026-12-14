@@ -278,6 +278,13 @@ final class HotkeyManager: ObservableObject, @unchecked Sendable {
             .store(in: &configObservers)
     }
 
+    private let showingGuidance = OSAllocatedUnfairLock(initialState: false)
+
+    func noteGuidanceActive(_ active: Bool) {
+        showingGuidance.withLock { $0 = active }
+        refreshConfigSnapshot()
+    }
+
     func noteListeningSessionActive(_ active: Bool) {
         listeningSessionActive.withLock { $0 = active }
         refreshConfigSnapshot()
@@ -299,7 +306,7 @@ final class HotkeyManager: ObservableObject, @unchecked Sendable {
             commandPTTKeyCode: settings.commandPTTHotkeyKeyCode,
             commandPTTModifiers: settings.commandPTTHotkeyModifierFlags,
             actionsEnabled: settings.actionsEnabled,
-            isRecording: settings.isRecording || listeningSessionActive.withLock { $0 },
+            isRecording: settings.isRecording || showingGuidance.withLock { $0 } || listeningSessionActive.withLock { $0 },
             isActionSessionActive: settings.isActionSessionActive,
             captureActive: hotkeyCaptureCount > 0,
             pasteLastKeyCode: settings.pasteLastHotkeyKeyCode,
@@ -317,7 +324,7 @@ final class HotkeyManager: ObservableObject, @unchecked Sendable {
     }
 
     /// Tap-thread entry point. Must return without blocking; actions are dispatched to main.
-    fileprivate nonisolated func handleTapEvent(_ event: HotkeyEvent) -> Bool {
+    fileprivate nonisolated func handleTapEvent(_ event: HotkeyEvent, local: Bool) -> Bool {
         let snapshot = config.withLock { $0 }
         let decision = decider.withLock { $0.decide(event, config: snapshot) }
         if !decision.actions.isEmpty {
@@ -327,7 +334,7 @@ final class HotkeyManager: ObservableObject, @unchecked Sendable {
             }
         }
         // A key that reaches another app may have moved its insertion point.
-        if !decision.consume, event.type == .keyDown { UserInputActivity.shared.noteInput() }
+        if !decision.consume, event.type == .keyDown { UserInputActivity.shared.noteInput(local: local) }
         return decision.consume
     }
 
@@ -464,7 +471,8 @@ private func hotkeyCallback(
     let keyboard = HotkeyEvent(type: event.type, keyCode: event.getIntegerValueField(.keyboardEventKeycode),
                                flags: event.flags, isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0,
                                timestamp: ProcessInfo.processInfo.systemUptime)
-    return manager.handleTapEvent(keyboard) ? nil : Unmanaged.passUnretained(event)
+    let local = event.getIntegerValueField(.eventTargetUnixProcessID) == Int64(getpid())
+    return manager.handleTapEvent(keyboard, local: local) ? nil : Unmanaged.passUnretained(event)
 }
 
 func displayNameForHotkey(keyCode: Int, modifierFlags: Int) -> String {

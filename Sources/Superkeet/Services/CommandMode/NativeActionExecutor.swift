@@ -100,6 +100,8 @@ final class NativeActionExecutor: NativeActionExecuting, NativeAppLaunching {
             }
         } catch is CancellationError {
             throw CancellationError()
+        } catch let error as ActionExecutionError {
+            throw error
         } catch let error as NativeOpenActionError {
             throw error
         } catch {
@@ -121,6 +123,8 @@ final class NativeActionExecutor: NativeActionExecuting, NativeAppLaunching {
             return launched
         } catch is CancellationError {
             throw CancellationError()
+        } catch let error as ActionExecutionError {
+            throw error
         } catch let error as NativeOpenActionError {
             throw error
         } catch {
@@ -198,7 +202,12 @@ struct SystemNativeWorkspace: NativeWorkspaceOpening {
 
     func waitForWindow(processIdentifier pid: Int32) async throws -> Bool {
         dispatchPrecondition(condition: .onQueue(.main))
-        return try await launchWaiter.wait { Self.isWindowReady(processIdentifier: pid) }
+        if Self.isWindowReady(processIdentifier: pid) { return true }
+        let changes = WindowReadiness()
+        defer { changes.close() }
+        changes.observeActivation(of: pid)
+        changes.observeEditor(in: pid)
+        return try await changes.wait(using: launchWaiter) { Self.isWindowReady(processIdentifier: pid) }
     }
 
     static func isWindowReady(processIdentifier pid: Int32) -> Bool {
@@ -270,8 +279,11 @@ final class SystemShortcutPresser: NativeShortcutPressing {
         var frontmostProcessIdentifier: () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
         var post: (KeyboardShortcut) -> Bool = { SystemShortcutPresser.post($0) }
         var windowIdentifiers: (pid_t) -> Set<CGWindowID> = { SystemNativeWorkspace.ordinaryWindowIdentifiers(processIdentifier: $0) }
+        var focus: (pid_t) -> TypingFocus? = TypingFocus.read
+        var revision: () -> UInt64 = { UserInputActivity.shared.actionRevision }
         var activationTimeout: Duration = .milliseconds(1_500)
         var windowTimeout: Duration = .seconds(1)
+        var observeEditor: @MainActor (WindowReadiness, pid_t) -> Void = { $0.observeEditor(in: $1) }
         var windowPollInterval: Duration = .milliseconds(20)
     }
 
@@ -287,37 +299,53 @@ final class SystemShortcutPresser: NativeShortcutPressing {
         guard environment.accessibilityTrusted() else { throw NativeOpenActionError.accessibilityRequired }
         guard let app = environment.runningApplication(url) else { throw NativeOpenActionError.appNotRunning(name) }
         let pid = app.processIdentifier
+        let revision = environment.revision()
         try Task.checkCancellation()
         if environment.frontmostProcessIdentifier() != pid {
+            let changes = WindowReadiness()
+            defer { changes.close() }
+            changes.observeActivation(of: pid)
             _ = app.activate(options: [])
             let waiter = NativeLaunchWaiter(timeout: environment.activationTimeout, pollInterval: .milliseconds(50))
-            guard try await waiter.wait(until: { environment.frontmostProcessIdentifier() == pid }) else {
+            guard try await changes.wait(using: waiter, until: { environment.frontmostProcessIdentifier() == pid }) else {
                 throw NativeOpenActionError.openFailed("\(name) did not come to the front, so \(shortcut.displayName) was not sent.")
             }
         }
         try Task.checkCancellation()
         let makesWindow = shortcut.createsWindow
+        let changes = WindowReadiness()
+        defer { changes.close() }
+        if makesWindow { environment.observeEditor(changes, pid) }
+        try Task.checkCancellation()
         let windowsBefore = makesWindow ? environment.windowIdentifiers(pid) : []
+        let editor = makesWindow ? environment.focus(pid) : nil
+        guard environment.frontmostProcessIdentifier() == pid, revision == environment.revision() else {
+            throw ActionExecutionError.unsafeTarget("Focus changed before the shortcut. The command stopped.")
+        }
         guard environment.post(shortcut) else {
             throw NativeOpenActionError.openFailed("The keyboard event for \(shortcut.displayName) could not be created.")
         }
         if makesWindow {
-            try await waitForNewWindow(in: name, pid: pid, shortcut: shortcut, excluding: windowsBefore)
+            try await waitForNewWindow(pid: pid, shortcut: shortcut, before: (windowsBefore, editor), revision: revision, changes: changes)
         }
         return pid
     }
 
-    /// The app draws the window some time after it receives the key, so the next step would act
-    /// before it exists. A window that never appears is not an error, since some apps make the new
-    /// document inside the window they already have, so the wait ends and the steps carry on.
-    private func waitForNewWindow(in name: String, pid: pid_t, shortcut: KeyboardShortcut, excluding known: Set<CGWindowID>) async throws {
-        let clock = ContinuousClock()
-        let started = clock.now
+    /// A same-window editor must also show a transition before a dependent edit can run.
+    private func waitForNewWindow(pid: pid_t, shortcut: KeyboardShortcut,
+                                  before: (Set<CGWindowID>, TypingFocus?), revision: UInt64, changes: WindowReadiness) async throws {
+        let (known, editor) = before
         let waiter = NativeLaunchWaiter(timeout: environment.windowTimeout, pollInterval: environment.windowPollInterval)
-        let appeared = try await waiter.wait { !environment.windowIdentifiers(pid).subtracting(known).isEmpty }
-        let milliseconds = Int(started.duration(to: clock.now) / .milliseconds(1))
-        let outcome = appeared ? "showed a new window" : "showed no new window, continuing"
-        nativeActionLog.info("\(shortcut.displayName, privacy: .public) in \(name, privacy: .public) \(outcome, privacy: .public) after \(milliseconds, privacy: .public) ms")
+        let appeared = try await changes.wait(using: waiter) {
+            if environment.revision() != revision || environment.frontmostProcessIdentifier() != pid { return true }
+            if !environment.windowIdentifiers(pid).subtracting(known).isEmpty { return true }
+            guard let current = environment.focus(pid) else { return false }
+            guard let editor else { return true }
+            return !editor.matches(current) || editor.selection?.location != current.selection?.location
+        }
+        guard appeared, environment.revision() == revision, environment.frontmostProcessIdentifier() == pid else {
+            throw ActionExecutionError.unsafeTarget("Sent \(shortcut.displayName), but couldn’t verify a new window or editor. Check the app before continuing.")
+        }
     }
 
     nonisolated static func post(_ shortcut: KeyboardShortcut) -> Bool {
@@ -325,9 +353,45 @@ final class SystemShortcutPresser: NativeShortcutPressing {
     }
 }
 
-/// Types dictated text with synthetic Unicode key events, the same path automatic paste uses for
-/// ⌘V, so it lands in whatever has the insertion point in the target app. Text is sent in short
-/// chunks (apps drop long Unicode strings on one event) and each new line becomes a Return press.
+/// Bind typing to an editable control without copying the contents of the document.
+struct TypingFocus {
+    let window: AXUIElement
+    let field: AXUIElement
+    let selection: CFRange?
+    var multiline = true
+
+    func matches(_ other: Self) -> Bool {
+        CFEqual(window, other.window) && CFEqual(field, other.field)
+    }
+
+    static func read(_ pid: pid_t) -> Self? {
+        func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
+            return value
+        }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.1)
+        guard let focused = attribute(app, kAXFocusedUIElementAttribute), CFGetTypeID(focused) == AXUIElementGetTypeID(),
+              let active = attribute(app, kAXFocusedWindowAttribute), CFGetTypeID(active) == AXUIElementGetTypeID() else { return nil }
+        let field = unsafeDowncast(focused, to: AXUIElement.self)
+        AXUIElementSetMessagingTimeout(field, 0.1)
+        guard let parent = attribute(field, kAXWindowAttribute), CFEqual(parent, active),
+              let role = attribute(field, kAXRoleAttribute) as? String,
+              [kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole].contains(role),
+              attribute(field, kAXSubroleAttribute) as? String != kAXSecureTextFieldSubrole,
+              attribute(field, kAXEnabledAttribute) as? Bool != false else { return nil }
+        var range = CFRange()
+        var selection: CFRange?
+        if let value = attribute(field, kAXSelectedTextRangeAttribute), CFGetTypeID(value) == AXValueGetTypeID(),
+           AXValueGetValue(unsafeDowncast(value, to: AXValue.self), .cfRange, &range) {
+            selection = range
+        }
+        return Self(window: unsafeDowncast(active, to: AXUIElement.self), field: field,
+                    selection: selection, multiline: role == kAXTextAreaRole)
+    }
+}
+
 @MainActor
 final class SystemTextTyper: NativeTextTyping {
     struct Environment {
@@ -335,7 +399,9 @@ final class SystemTextTyper: NativeTextTyping {
         var runningApplication: (URL) -> NSRunningApplication? = { SystemNativeWorkspace.runningApplication(at: $0) }
         var frontmostProcessIdentifier: () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
         var postText: (String) -> Bool = { SystemTextTyper.post($0) }
-        var postReturn: () -> Bool = { KeyboardShortcut(keys: ["return"]).map(SystemShortcutPresser.post) ?? false }
+        var verificationTimeout: Duration = .milliseconds(200)
+        var focus: (pid_t) -> TypingFocus? = TypingFocus.read
+        var revision: () -> UInt64 = { UserInputActivity.shared.actionRevision }
         var activationTimeout: Duration = .milliseconds(1_500)
         var chunkDelay: Duration = .milliseconds(8)
     }
@@ -354,26 +420,49 @@ final class SystemTextTyper: NativeTextTyping {
         guard environment.accessibilityTrusted() else { throw NativeOpenActionError.accessibilityRequired }
         guard let app = environment.runningApplication(url) else { throw NativeOpenActionError.appNotRunning(name) }
         let pid = app.processIdentifier
+        let revision = environment.revision()
         try Task.checkCancellation()
         if environment.frontmostProcessIdentifier() != pid {
+            let changes = WindowReadiness()
+            defer { changes.close() }
+            changes.observeActivation(of: pid)
             _ = app.activate(options: [])
             let waiter = NativeLaunchWaiter(timeout: environment.activationTimeout, pollInterval: .milliseconds(50))
-            guard try await waiter.wait(until: { environment.frontmostProcessIdentifier() == pid }) else {
+            guard try await changes.wait(using: waiter, until: { environment.frontmostProcessIdentifier() == pid }) else {
                 throw NativeOpenActionError.openFailed("\(name) did not come to the front, so nothing was typed.")
             }
         }
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
-        for (index, line) in lines.enumerated() {
-            if index > 0 {
-                try Task.checkCancellation()
-                guard environment.postReturn() else { throw NativeOpenActionError.openFailed("The Return key event could not be created.") }
-                try await Task.sleep(for: environment.chunkDelay)
+        guard let target = environment.focus(pid), target.multiline || !text.contains(where: \.isNewline) else {
+            throw ActionExecutionError.unsafeTarget("Focus an editable field in \(name) before typing.")
+        }
+        func checkedFocus() throws -> TypingFocus {
+            try Task.checkCancellation()
+            guard let current = environment.focus(pid), current.matches(target),
+                  environment.frontmostProcessIdentifier() == pid, revision == environment.revision() else {
+                throw ActionExecutionError.unsafeTarget("Typing stopped because focus or user input changed. Check \(name) for partial text.")
             }
-            for chunk in Self.chunks(of: String(line)) {
-                try Task.checkCancellation()
-                guard environment.postText(chunk) else { throw NativeOpenActionError.openFailed("The keyboard event for the text could not be created.") }
-                try await Task.sleep(for: environment.chunkDelay)
+            return current
+        }
+        var selection = target.selection
+        for chunk in Self.chunks(of: text) {
+            let before = try checkedFocus()
+            guard selection?.location == before.selection?.location, selection?.length == before.selection?.length,
+                  environment.postText(chunk) else {
+                throw ActionExecutionError.unsafeTarget("Typing stopped. Check \(name) for partial text.")
             }
+            let deadline = ContinuousClock.now + environment.verificationTimeout
+            repeat {
+                try await Task.sleep(for: environment.chunkDelay)
+                let current = try checkedFocus()
+                if let start = selection, let end = current.selection, end.length == 0,
+                   end.location == start.location + chunk.utf16.count {
+                    selection = end
+                    break
+                }
+                guard selection != nil, ContinuousClock.now < deadline else {
+                    throw ActionExecutionError.unsafeTarget("Sent keystrokes to \(name), but couldn’t verify the text. Check the field before continuing.")
+                }
+            } while true
         }
         return pid
     }

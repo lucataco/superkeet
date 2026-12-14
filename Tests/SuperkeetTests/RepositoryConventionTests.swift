@@ -25,7 +25,7 @@ final class RepositoryConventionTests: XCTestCase {
     /// Model files that no test names yet. The list may only shrink: adding a file here is not
     /// how a new model gets through, and an entry that has gained a test must be removed.
     private static let modelsWithoutTests: Set<String> = [
-        "ActionJSON.swift", "ActiveTabIntent.swift", "CaptureSoundStyle.swift", "EscapeHotkeyPolicy.swift",
+        "ActiveTabIntent.swift", "CaptureSoundStyle.swift", "EscapeHotkeyPolicy.swift",
         "IntentRouterChoice.swift", "LossyDecoding.swift", "SensitiveDataPolicy.swift", "ToggleHotkeyPolicy.swift"
     ]
 

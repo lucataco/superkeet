@@ -42,7 +42,7 @@ enum ActionApprovalPolicy: String, CaseIterable, Identifiable {
         case .readOnlyAuto:
             return "Run read-only tools automatically; confirm anything that changes state."
         case .autoApprove:
-            return "Run everything without asking. Only destructive tools still confirm."
+            return "Run routine changes automatically. Review destructive tools, sensitive controls and unidentified clicks."
         }
     }
 
@@ -62,7 +62,14 @@ enum ActionApprovalPolicy: String, CaseIterable, Identifiable {
     }
 
     func requiresApproval(for spec: ActionToolSpec) -> Bool {
-        requiresApproval(for: spec.risk) && !(self == .readOnlyAuto && spec.approvalExempt)
+        if spec.risk == .destructive || spec.requiresReview { return true }
+        if ["click", "double_click", "right_click", "middle_click"].contains(spec.toolName.lowercased()) {
+            guard let label = spec.observedTarget else { return true }
+            let words = label.lowercased().split { !$0.isLetter }
+            let sensitive: Set<String> = ["delete", "remove", "erase", "send", "submit", "purchase", "buy", "pay", "allow", "grant", "authorize"]
+            if words.contains(where: { sensitive.contains(String($0)) }) { return true }
+        }
+        return requiresApproval(for: spec.risk) && !(self == .readOnlyAuto && spec.approvalExempt)
     }
 
     static func togglingAutoApprove(
