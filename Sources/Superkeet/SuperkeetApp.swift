@@ -92,9 +92,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         hotkeyManager.onEscapePressed = { [weak self] in
             appLog.info("Escape callback fired — cancelling active work")
-            ListeningSessionController.shared.end(dispatchPending: false)
+            ListeningSessionController.shared.stopAll()
             self?.menuBarManager.cancelRecordingOnly()
-            AgentSessionController.shared.cancel()
         }
     }
 

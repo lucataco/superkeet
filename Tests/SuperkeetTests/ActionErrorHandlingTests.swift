@@ -32,10 +32,7 @@ final class ActionErrorHandlingTests: XCTestCase {
     }
 
     func testTimedOutChangesAreReportedAsUnknownAndNotToBeRepeated() throws {
-        let change = try XCTUnwrap(ActionErrorHandling.modelResult(for: ActionExecutionError.timedOut, mutating: true))
-        XCTAssertTrue(change.contains("\"code\":\"timed_out\""))
-        XCTAssertTrue(change.contains("may or may not have happened"))
-        XCTAssertTrue(change.contains("Do not repeat it"))
+        XCTAssertNil(ActionErrorHandling.modelResult(for: ActionExecutionError.timedOut, mutating: true))
         let read = try XCTUnwrap(ActionErrorHandling.modelResult(for: ActionExecutionError.timedOut, mutating: false))
         XCTAssertTrue(read.contains("result is unknown"))
         XCTAssertFalse(read.contains("Do not repeat it"))

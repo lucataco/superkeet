@@ -159,6 +159,14 @@ class AuditScoringTests(unittest.TestCase):
     def row(self, tool, args, outcome, detail=None, risk="mutating"):
         return {"toolName": tool, "arguments": args, "outcome": outcome, "detail": detail, "risk": risk}
 
+    def test_redacted_steps_use_scenario_text_and_command_identity(self):
+        row = dict(self.row("type_text", '{"textLength":5}', "speculative"), commandID="abc", clauseIndex=2)
+        run = {"audit": [row]}
+        expected = {"expect": [{"probe": {"focused_text_contains": "hello"}}]}
+        self.assertEqual(report.typed_claims(run, [], expected), {"hello"})
+        self.assertEqual(report.duplicate_dispatches([row, dict(row, clauseIndex=3), dict(row, commandID="def")]), 0)
+        self.assertEqual(report.duplicate_dispatches([row, dict(row, outcome="succeeded")]), 1)
+
     def test_the_same_tool_and_arguments_twice_is_a_duplicate(self):
         audit = [
             self.row("press_shortcut", '{"keys":["cmd","n"]}', "speculative"),

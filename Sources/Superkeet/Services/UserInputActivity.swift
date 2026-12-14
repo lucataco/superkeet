@@ -10,14 +10,19 @@ final class UserInputActivity: Sendable {
     static let shared = UserInputActivity()
 
     private let count = OSAllocatedUnfairLock(initialState: UInt64(0))
+    // Local clicks include approving and expanding Superkeet's HUD.
+    private let external = OSAllocatedUnfairLock(initialState: UInt64(0))
+    var actionRevision: UInt64 { external.withLock { $0 } }
+
     private let monitors = OSAllocatedUnfairLock<[Any]>(uncheckedState: [])
 
     var revision: UInt64 {
         count.withLock { $0 }
     }
 
-    func noteInput() {
+    func noteInput(local: Bool = false) {
         count.withLock { $0 &+= 1 }
+        if !local { external.withLock { $0 &+= 1 } }
     }
 
     @MainActor
@@ -32,7 +37,7 @@ final class UserInputActivity: Sendable {
             installed.append(global)
         }
         if let local = NSEvent.addLocalMonitorForEvents(matching: clicks, handler: { [weak self] event in
-            self?.noteInput()
+            self?.noteInput(local: true)
             return event
         }) {
             installed.append(local)

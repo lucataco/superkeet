@@ -16,6 +16,8 @@ final class ListeningSessionController: ObservableObject {
         var isRecording: @MainActor () -> Bool
         var isStartPending: @MainActor () -> Bool
         var playSound: @MainActor (CaptureSoundPlayer.Event) -> Void
+        var cancelRun: @MainActor () -> Void = {}
+        var cancelPendingCommand: @MainActor () -> Void = {}
         var forgetContext: @MainActor () -> Void = {}
     }
 
@@ -62,6 +64,10 @@ final class ListeningSessionController: ObservableObject {
             isRecording: { AppSettings.shared.isRecording },
             isStartPending: { MenuBarManager.shared.isRecordingStartPending },
             playSound: { CaptureSoundPlayer.play($0) },
+            cancelRun: { AgentSessionController.shared.cancel() },
+            cancelPendingCommand: {
+                if ParakeetService.shared.take?.kind == .command { MenuBarManager.shared.cancelRecordingOnly() }
+            },
             forgetContext: { AgentSessionController.shared.forgetCarriedContext() }
         )
     }
@@ -94,6 +100,17 @@ final class ListeningSessionController: ObservableObject {
         sessionLog.info("Listening session started")
         hooks.playSound(.start)
         hooks.startRecording()
+    }
+
+    /// Includes one-shot commands and takes that are already transcribing.
+    func stopAll() {
+        if isActive {
+            end(dispatchPending: false)
+        } else {
+            hooks.forgetContext()
+        }
+        hooks.cancelPendingCommand()
+        hooks.cancelRun()
     }
 
     func end(dispatchPending: Bool) {

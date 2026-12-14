@@ -62,7 +62,7 @@ struct SpeculativeIntentDetector {
         lastText = partial.text
         lastWasFinal = partial.isFinal
 
-        guard ActiveTabIntent.extract(partial.text) == nil,
+        guard ActionSteering.parse(partial.text) == nil, !ShowMeRequest.defersEarlyActions(partial.text), ActiveTabIntent.extract(partial.text) == nil,
               let clause = Self.leadingClause(in: partial.text), !clause.containsURL,
               let app = resolveApp(clause) else {
             streak = nil

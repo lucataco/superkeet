@@ -10,7 +10,10 @@ private let agentLog = Logger(subsystem: "com.superkeet.app", category: "AgentSe
 
 @MainActor
 final class AgentSessionController: ObservableObject {
-    static let shared = AgentSessionController(intentRouterFactory: { AgentSessionController.makeIntentRouter() })
+    static let shared = AgentSessionController(
+        intentRouterFactory: { AgentSessionController.makeIntentRouter() },
+        stopListening: { ListeningSessionController.shared.end(dispatchPending: false) }
+    )
 
     enum Phase: Equatable {
         case idle
@@ -46,7 +49,10 @@ final class AgentSessionController: ObservableObject {
     @Published private(set) var stepTotal: Int = 0
     @Published private(set) var carriedApp: NativeLaunchedApp?
 
+    let guidance: ShowMeController
     private let settings: AppSettings
+    private let approvals: ActionApprovalController
+    private let stopListening: () -> Void
     private let router: any ActionRouting
     private let plannerFactory: @MainActor () -> (any ActionPlanning)?
     private let intentRouterFactory: @MainActor () -> (any IntentRouting)?
@@ -60,7 +66,7 @@ final class AgentSessionController: ObservableObject {
     private var deadlineTask: Task<Void, Never>?
     private var reportedRuntimeIssue: String?
     private var activeRun: RunContext?
-    private var queue: [(text: String, handoff: SpeculativeHandoff?)] = [] {
+    private var queue: [(text: String, handoff: SpeculativeHandoff?, guidance: ShowMeRequest?, pid: pid_t?)] = [] {
         didSet { queuedCommands = queue.map(\.text) }
     }
 
@@ -71,15 +77,22 @@ final class AgentSessionController: ObservableObject {
     static let plannerPrewarmInterval: Duration = .seconds(45)
     private var lastPlannerPrewarm: ContinuousClock.Instant?
 
+    private enum DirectStep {
+        case press(GuidedPress)
+        case replace(NativeOpenAction)
+    }
+
     @MainActor
     private final class RunContext {
         struct CachedResult {
             let output: String
             let mutating: Bool
             let idempotent: Bool
+            let clauseIndex: Int
         }
 
         let budget: StepBudget
+        var directStep: DirectStep?
         var handoff: SpeculativeHandoff?
         var toolResults: [String: CachedResult] = [:]
         var cancelOperations: [UUID: @Sendable () -> Void] = [:]
@@ -93,17 +106,35 @@ final class AgentSessionController: ObservableObject {
         /// Tool calls asked for since the planner last started, including ones answered from an
         /// earlier result. Zero after a planned step means the model did nothing.
         var requestedToolCalls = 0
-        var observation = ObservationBinding()
+        var clauseIndex = 0
+        var unconfirmedPrerequisite = false
+        var failedChange: Error?
+        var lastToolFailure: Error?
+        var observations: [UUID: ObservationBinding] = [:]
+        var observationRequests: [UUID: UUID] = [:]
+        let sessionLabel = ObservationBinding.newSessionLabel()
+        var inputRevision = UserInputActivity.shared.actionRevision
+        var foregroundPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         var currentProcessIdentifier: Int32?
         var lastApp: NativeLaunchedApp?
         var tools: [ActionToolSpec] = []
 
-        init(limit: Int) {
-            budget = StepBudget(limit: limit)
-            observation.sessionLabel = ObservationBinding.newSessionLabel()
+        init(budget: StepBudget) {
+            self.budget = budget
+        }
+
+        func refreshFocus() {
+            let current = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            if inputRevision != UserInputActivity.shared.actionRevision || foregroundPID != current {
+                invalidateObservations()
+                inputRevision = UserInputActivity.shared.actionRevision
+                foregroundPID = current
+            }
         }
 
         func invalidateObservations() {
+            observationRequests.removeAll()
+            observations.removeAll()
             toolResults = toolResults.filter { $0.value.mutating }
         }
 
@@ -123,8 +154,14 @@ final class AgentSessionController: ObservableObject {
         awaitWindow: (@MainActor (Int32) async -> Bool)? = nil,
         audit: ActionAuditStore? = nil,
         frontmostApp: (@MainActor () -> String?)? = nil,
-        isListeningSessionActive: (() -> Bool)? = nil
+        isListeningSessionActive: (() -> Bool)? = nil,
+        guidance: ShowMeController? = nil,
+        approvals: ActionApprovalController? = nil,
+        stopListening: @escaping () -> Void = {}
     ) {
+        self.approvals = approvals ?? .shared
+        self.stopListening = stopListening
+        self.guidance = guidance ?? ShowMeController()
         self.settings = settings ?? .shared
         self.router = router ?? ActionToolRouter.shared
         self.audit = audit ?? .shared
@@ -187,37 +224,166 @@ final class AgentSessionController: ObservableObject {
         intentRouterFactory()?.prewarm()
     }
 
+    /// During a pause only the local router may see unfinished speech. Leave native,
+    /// compound and screen requests alone. They won't use a reading on the final path.
+    func prepareReading(_ text: String) -> SpeculativeReading? {
+        guard settings.actionIntentRouter == .onDevice, !isRunning, ActionSteering.parse(text) == nil, !ShowMeRequest.defersEarlyActions(text) else { return nil }
+        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let app = frontmostApp()
+        if let carriedApp, carriedApp.processIdentifier != pid || carriedApp.name != app { return nil }
+        let plan = CommandDecomposer.decompose(text)
+        guard !plan.isCompound, let clause = plan.clauses.first, clause.intent.action == .other,
+              !clause.intent.needsPlanner, !clause.text.isEmpty, NativeTypeRecipe.recipe(for: clause.text) == nil,
+              NativeClauseRouter.action(for: clause.text, context: NativeClauseContext(
+                currentApp: carriedApp?.name, resolveApp: resolveApp, isRunning: isAppRunning
+              )) == nil, let router = intentRouterFactory() else { return nil }
+        return SpeculativeReading(clause: clause.text, app: app, pid: pid,
+                                  revision: UserInputActivity.shared.actionRevision, routerID: ObjectIdentifier(router),
+                                  task: Task { @MainActor in
+                                      guard !Task.isCancelled else { return nil }
+                                      return await router.route(clause.text, currentApp: app)
+                                  })
+    }
+
     func handleCommand(_ text: String, speculative: SpeculativeLaunch? = nil) {
         handleCommand(text, handoff: speculative.map { SpeculativeHandoff(launch: $0) })
     }
 
-    func handleCommand(_ text: String, handoff: SpeculativeHandoff?) {
+    func handleCommand(_ text: String, handoff: SpeculativeHandoff?, recordingPID: pid_t? = nil) {
         dispatchPrecondition(condition: .onQueue(.main))
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let handoff = handoff?.isEmpty == false ? handoff : nil
+        guard !trimmed.isEmpty else { handoff?.cancelSteps(); return }
+        if let steering = ActionSteering.parse(trimmed) {
+            handoff?.cancelSteps()
+            if let generation = handoff?.guidanceGeneration, generation != guidance.generation {
+                switch steering {
+                case .press, .other, .choose: return
+                default: break
+                }
+            }
+            steer(steering, text: trimmed, recordingPID: recordingPID)
+            return
+        }
+        let request = ShowMeRequest.spoken(trimmed, installed: { resolveApp($0) != nil })
+        if request != nil { handoff?.cancelSteps() }
+        if let reading = handoff?.reading {
+            let plan = CommandDecomposer.decompose(trimmed)
+            if isRunning || plan.isCompound || reading.clause != plan.clauses.first?.text { reading.task.cancel() }
+        }
+        let handoff = request == nil && handoff?.isEmpty == false ? handoff : nil
         if isRunning {
             guard queue.count < Self.maximumQueuedCommands else {
+                handoff?.cancelSteps()
                 activityLog.append("Command queue full (\(Self.maximumQueuedCommands) waiting); skipped “\(trimmed)”")
                 return
             }
-            queue.append((text: trimmed, handoff: handoff))
+            queue.append((trimmed, handoff, request, recordingPID))
             return
         }
         clearReportedRuntimeIssue()
-        startCommand(trimmed, handoff: handoff)
+        startCommand(trimmed, handoff: handoff, request: request, pid: recordingPID)
     }
 
-    private func startCommand(_ text: String, handoff: SpeculativeHandoff?) {
+    /// The visible match is the only valid referent. Relative commands are never
+    /// queued for a future window or sent to a model to guess their target.
+    private func steer(_ command: ActionSteering, text: String, recordingPID: pid_t?) {
+        switch command {
+        case .stop, .wait:
+            let hadWork = isRunning || guidance.state != .idle || phase == .cancelled
+            interrupt()
+            if command == .stop { stopListening() }
+            reset()
+            if command == .stop {
+                phase = .finished("Stopped.")
+            } else {
+                phase = .finished(hadWork ? "Stopped pending actions." : "Nothing to do.")
+            }
+        case .useApp(let name):
+            // A browser correction can redirect a pending, explicitly spoken URL.
+            // Never replay an already dispatched step or a model-supplied destination.
+            let destination = pendingDestination()
+            interrupt()
+            reset()
+            guard settings.actionsEnabled, let url = resolveApp(name),
+                  AppResolver.matchesInstalledName(name, url: url) else {
+                phase = .failed("I couldn’t identify that app. Say its installed name.")
+                return
+            }
+            let app = url.deletingPathExtension().lastPathComponent
+            let action: NativeOpenAction
+            if let destination, ActionIntentPolicy.isBrowserName(app) {
+                action = .openURL(url: destination, browser: app)
+            } else {
+                action = .openApp(name: app)
+            }
+            beginRun(text, handoff: nil, direct: .replace(action))
+        case .other, .choose:
+            if case .press = activeRun?.directStep, guidance.onTargetLost != nil {
+                discardPendingWork(keepingGuide: true)
+            }
+            guard !isRunning else { return }
+            let number: Int?
+            if case .choose(let choice) = command { number = choice } else { number = nil }
+            guidance.selectMatch(number: number, expectedPID: recordingPID)
+        case .press:
+            guard !isRunning, settings.actionsEnabled, let press = guidance.preparePress(expectedPID: recordingPID) else { return }
+            beginRun(text, handoff: nil, direct: .press(press))
+        }
+    }
+
+    func submitGuidanceReply(_ text: String, generation: UUID) {
+        guard !isRunning, settings.actionsEnabled, let command = guidance.followUp(text, generation: generation) else { return }
+        steer(command, text: text, recordingPID: nil)
+    }
+
+    private func pendingDestination() -> URL? {
+        guard isRunning, let pending = approvals.pending, pending.tool.serverID == NativeOpenAction.serverID,
+              pending.tool.toolName == "open_url", !CommandDecomposer.decompose(commandText).isCompound,
+              case .openURL(let requested, _)? = NativeOpenAction.fastPath(for: HeuristicIntentExtractor.intent(for: commandText)),
+              case .openURL(let waiting, _)? = try? NativeOpenAction.decode(toolName: "open_url", argumentsJSON: pending.argumentsJSON),
+              requested == waiting else { return nil }
+        return requested
+    }
+
+    func interrupt() {
+        cancel()
+        carriedApp = nil
+    }
+
+    func beginShowMeEntry() {
+        guard !isRunning, settings.actionsEnabled else { return }
+        reset()
+        guidance.begin()
+    }
+
+    private func startCommand(_ text: String, handoff: SpeculativeHandoff?, request: ShowMeRequest?, pid: pid_t?) {
         dispatchPrecondition(condition: .onQueue(.main))
-        let run = RunContext(limit: max(1, settings.actionMaxSteps))
+        guidance.dismiss()
+        if let request {
+            reset()
+            // A newer queued command supersedes an unanswered location question.
+            if queue.isEmpty { guidance.begin(request, expectedPID: pid) } else { startNextCommand() }
+            return
+        }
+        beginRun(text, handoff: handoff)
+    }
+
+    private func beginRun(_ text: String, handoff: SpeculativeHandoff?, direct: DirectStep? = nil) {
+        let run = RunContext(budget: handoff?.budget ?? StepBudget(settings: settings))
+        run.directStep = direct
+        if case .press = direct {
+            guidance.onTargetLost = { [weak self, weak run] in
+                guard let self, let run, self.activeRun === run else { return }
+                self.finish(.failed(ShowMeError.changed.localizedDescription), run: run)
+            }
+        }
         run.handoff = handoff
         activeRun = run
         commandText = text
         liveMessage = ""
         activityLog = []
         checklist = ActionChecklist()
-        stepIndex = 0
+        stepIndex = run.budget.used
         stepTotal = run.budget.limit
         phase = .planning
         settings.isActionSessionActive = true
@@ -227,9 +393,9 @@ final class AgentSessionController: ObservableObject {
             if let handoff { await self?.adopt(handoff, run: run) }
             await self?.run(text, context: run)
         }
-        let deadlineSeconds = max(Self.minimumRunDeadlineSeconds, settings.actionRunDeadlineSeconds)
+        let deadlineSeconds = run.budget.deadlineSeconds
         deadlineTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(deadlineSeconds))
+            try? await Task.sleep(until: run.budget.deadline, clock: .continuous)
             guard !Task.isCancelled, let self, self.activeRun === run else { return }
             agentLog.info("Action session exceeded its \(deadlineSeconds)s deadline")
             self.finish(.failed(ActionExecutionError.runDeadlineExceeded(seconds: deadlineSeconds).localizedDescription), run: run)
@@ -238,20 +404,31 @@ final class AgentSessionController: ObservableObject {
 
     func cancel() {
         dispatchPrecondition(condition: .onQueue(.main))
+        discardPendingWork(keepingGuide: false)
+    }
+
+    private func discardPendingWork(keepingGuide: Bool) {
+        guidance.onTargetLost = nil
+        if !keepingGuide { guidance.dismiss() }
         queue.forEach { $0.handoff?.cancelSteps() }
         queue.removeAll()
         guard let run = activeRun else { return }
+        if keepingGuide { run.directStep = nil }
         finish(.cancelled, run: run)
     }
 
     func forgetCarriedContext() {
         dispatchPrecondition(condition: .onQueue(.main))
+        if case .press = activeRun?.directStep { cancel() }
+        queue.removeAll { $0.guidance != nil }
+        guidance.dismiss()
         carriedApp = nil
     }
 
     func reset() {
         dispatchPrecondition(condition: .onQueue(.main))
         guard !phase.isActive else { return }
+        guidance.dismiss()
         phase = .idle
         commandText = ""
         liveMessage = ""
@@ -272,7 +449,13 @@ final class AgentSessionController: ObservableObject {
 
     private func adopt(_ handoff: SpeculativeHandoff, run: RunContext) async {
         dispatchPrecondition(condition: .onQueue(.main))
-        if let launch = handoff.launch { await adopt(launch, run: run) }
+        if let launch = handoff.launch {
+            await adopt(launch, run: run)
+            if let failure = run.speculative?.failure {
+                finish(failure == "cancelled" ? .cancelled : .failed(failure), run: run)
+                return
+            }
+        }
         for stepRun in handoff.steps {
             guard activeRun === run else { return }
             settings.actionStatusText = "Finishing \(stepRun.step.action.spec.displayName)…"
@@ -288,10 +471,13 @@ final class AgentSessionController: ObservableObject {
                     run.openedApps.removeAll { $0.processIdentifier == launched.processIdentifier }
                     run.openedApps.append(launched)
                 }
-            } else if let failure = result.failure, failure != "cancelled" {
+            } else if let failure = result.failure {
                 activityLog.append("Couldn't \(result.lowercasedSummary) early: \(failure)")
+                finish(failure == "cancelled" ? .cancelled : .failed(failure), run: run)
+                return
             }
         }
+        stepIndex = run.budget.used
         settings.actionStatusText = "Thinking…"
     }
 
@@ -338,6 +524,19 @@ final class AgentSessionController: ObservableObject {
     private func run(_ task: String, context run: RunContext) async {
         do {
             try requireCurrent(run)
+            if let direct = run.directStep {
+                let result: String
+                switch direct {
+                case .replace(let action):
+                    result = try await performNative(action, clause: task, run: run)
+                    run.lastApp = NativeLaunchedApp(summary: result)
+                case .press(let action):
+                    result = try await pressHighlighted(action, run: run)
+                }
+                try requireCurrent(run)
+                finish(.finished(result), run: run)
+                return
+            }
             let plan = CommandDecomposer.decompose(task)
             let execution = CommandExecution(plan: plan)
             let intent = HeuristicIntentExtractor.intent(for: task)
@@ -384,6 +583,7 @@ final class AgentSessionController: ObservableObject {
 
             for clause in plan.clauses {
                 try requireCurrent(run)
+                run.clauseIndex = clause.index
                 run.beginStep()
                 execution.context.stepNumber = clause.index + 1
                 run.focusTerms = clause.focusTerms
@@ -412,6 +612,34 @@ final class AgentSessionController: ObservableObject {
         }
     }
 
+    private func pressHighlighted(_ action: GuidedPress, run: RunContext) async throws -> String {
+        let request = action.request
+        let started = ContinuousClock.now
+        var outcome = "failed"
+        defer {
+            if settings.actionAuditEnabled {
+                audit.record(serverName: "superkeet", toolName: request.tool.toolName, risk: .mutating, argumentsJSON: "{}",
+                             outcome: Task.isCancelled ? "cancelled" : outcome,
+                             durationMs: ActionToolRouter.milliseconds(started.duration(to: .now)), commandID: run.budget.id, clauseIndex: 0)
+            }
+        }
+        try run.budget.reserve()
+        stepIndex = run.budget.used
+        settings.actionStatusText = "Waiting for approval…"
+        let decision = try await ownedOperation(run: run) { [approvals] in await approvals.request(request) }
+        guard decision == .approve else {
+            outcome = "denied"
+            throw ActionExecutionError.approvalDenied(request.tool.displayName)
+        }
+        try run.budget.checkControl()
+        guard settings.actionsEnabled else { throw ActionExecutionError.cancelled }
+        apply(.toolStarted(request.tool), run: run)
+        try await guidance.press(action)
+        try requireCurrent(run)
+        outcome = "succeeded"
+        return "Sent a press to “\(action.control.label)” in \(action.appName)."
+    }
+
     private enum StepRoute {
         case alreadyDone(appName: String)
         case earlyStep(SpeculativeStepResult)
@@ -424,7 +652,7 @@ final class AgentSessionController: ObservableObject {
     }
 
     private func route(for clause: CommandClause, context: ActionPlanContext, plan: CommandPlan, run: RunContext) -> StepRoute {
-        if plan.isCompound, let prior = run.speculative, prior.launched != nil,
+        if plan.isCompound, clause.index == 0, let prior = run.speculative, prior.launched != nil,
            CommandDecomposer.clause(clause, isSatisfiedBy: prior, resolveApp: resolveApp) {
             return .alreadyDone(appName: prior.appName)
         }
@@ -590,6 +818,11 @@ final class AgentSessionController: ObservableObject {
             return try await performTypeText(target, clause: clause.text, run: run)
 
         case .planned:
+            if case .openApp(let name)? = NativeOpenAction.fastPath(for: clause.intent),
+               resolveApp(name) == nil, NativeAppRecipe.recipe(for: clause.text) == nil {
+                guard execution.context.currentApp != nil else { throw NativeOpenActionError.appNotFound(name) }
+                break
+            }
             switch try await readClause(clause, execution: execution, run: run) {
             case .ran(let output): return output
             case .nothingToDo: return nil
@@ -607,6 +840,7 @@ final class AgentSessionController: ObservableObject {
         apply(.planning, run: run)
         let openedBefore = run.openedApps
         run.requestedToolCalls = 0
+        run.lastToolFailure = nil
         let output = try await planner.run(
             step: ActionPlanStep(task: clause.text, context: execution.context),
             tools: execution.tools, maxSteps: run.budget.remaining, execute: execute
@@ -615,13 +849,15 @@ final class AgentSessionController: ObservableObject {
         }
         try requireCurrent(run)
         for app in run.openedApps where !openedBefore.contains(app) { execution.context.recordOpened(app) }
-        // With only the built-in actions on offer, a step the model answered without acting did
-        // nothing. It gets no line and no checkmark: the model's words, then what would let
-        // Superkeet do more.
-        if execution.missingInventory != nil, run.requestedToolCalls == 0 {
-            let reply = BuiltInActionsReply.text(for: output)
+        if let failure = run.failedChange ?? run.lastToolFailure { throw failure }
+        if run.requestedToolCalls == 0 {
+            let answer = output.trimmingCharacters(in: .whitespacesAndNewlines)
+            let reply = execution.missingInventory == nil
+                ? (answer.isEmpty ? "No action was taken." : answer)
+                : BuiltInActionsReply.text(for: output)
             checklist.dropOpenLine()
             checklist.addReply(reply)
+            run.unconfirmedPrerequisite = true
             return reply
         }
         checklist.settleOpenLine()
@@ -639,10 +875,25 @@ final class AgentSessionController: ObservableObject {
     /// reading resolves to a built-in action, that action runs on the speaker's own words, the
     /// way a native route's would; otherwise the planner takes the clause as before.
     private func readClause(_ clause: CommandClause, execution: CommandExecution, run: RunContext) async throws -> ReadClause {
-        guard let intentRouter = intentRouterFactory() else { return .unread }
+        guard !clause.intent.needsPlanner, let intentRouter = intentRouterFactory() else { return .unread }
         let app = execution.context.currentApp?.name ?? frontmostApp()
         settings.actionStatusText = "Reading…"
-        let intent = await intentRouter.route(clause.text, currentApp: app)
+        let intent: RoutedIntent?
+        if let reading = run.handoff?.reading, !reading.task.isCancelled, !execution.plan.isCompound,
+           reading.clause == clause.text, reading.app == app, reading.routerID == ObjectIdentifier(intentRouter),
+           reading.pid == NSWorkspace.shared.frontmostApplication?.processIdentifier,
+           reading.revision == UserInputActivity.shared.actionRevision {
+            intent = await reading.task.value
+            try requireCurrent(run)
+            guard !reading.task.isCancelled, settings.actionIntentRouter == .onDevice,
+                  reading.pid == NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                  reading.revision == UserInputActivity.shared.actionRevision, reading.app == frontmostApp() else {
+                throw ActionExecutionError.unsafeTarget("Focus changed while reading the command. Try again.")
+            }
+        } else {
+            run.handoff?.reading?.task.cancel()
+            intent = await intentRouter.route(clause.text, currentApp: app)
+        }
         try requireCurrent(run)
         guard let intent else { return .unread }
         let context = NativeClauseContext(currentApp: app, resolveApp: resolveApp, isRunning: isAppRunning)
@@ -658,28 +909,28 @@ final class AgentSessionController: ObservableObject {
             activityLog.append("Read “\(clause.text)” as \(intent.kind.rawValue)")
             if action.actsInsideApp { try await settleWindows(execution, run: run) }
             apply(.planning, run: run)
-            let output = try await performNative(action, clause: clause.text, run: run)
+            let output = try await performNative(action, clause: clause.text, run: run, dictated: intent.kind != .openWebsite && intent.kind != .webSearch)
             if let launched = NativeLaunchedApp(summary: output) { execution.context.recordOpened(launched) }
             return .ran(output)
         }
     }
 
-    private func performNative(_ action: NativeOpenAction, clause: String, run: RunContext) async throws -> String {
+    private func performNative(_ action: NativeOpenAction, clause: String, run: RunContext, dictated: Bool = true) async throws -> String {
         let arguments = try action.argumentsJSON()
         let launchedEarly = speculativeLaunch(satisfying: action.spec, argumentsJSON: arguments, run: run) != nil
         if !launchedEarly {
             checklist.setOpenLine(action.lineTitle(clause: clause))
         }
-        let output = try await performStep(spec: action.spec, argumentsJSON: arguments, dictated: true, run: run)
+        let output = try await performStep(spec: action.spec, argumentsJSON: arguments, dictated: dictated, run: run)
         checklist.settleOpenLine(title: action.lineDoneTitle(clause: clause, output: output))
         return output
     }
 
     private func settleWindows(_ execution: CommandExecution, run: RunContext) async throws {
-        for app in execution.context.openedApps where !app.windowReady && !run.windowReadyProcesses.contains(app.processIdentifier) {
+        if let app = execution.context.currentApp, !app.windowReady, !run.windowReadyProcesses.contains(app.processIdentifier) {
             let ready = await awaitWindow(app.processIdentifier)
             try requireCurrent(run)
-            guard ready else { continue }
+            guard ready else { throw ActionExecutionError.unsafeTarget("The target window did not appear.") }
             run.windowReadyProcesses.insert(app.processIdentifier)
             execution.context.markWindowReady(processIdentifier: app.processIdentifier)
             run.openedApps = run.openedApps.map { $0.processIdentifier == app.processIdentifier ? $0.withWindowReady(true) : $0 }
@@ -709,29 +960,43 @@ final class AgentSessionController: ObservableObject {
     private func completeArguments(_ argumentsJSON: String, for spec: ActionToolSpec, run: RunContext) async throws -> String {
         guard spec.serverID != NativeOpenAction.serverID else { return argumentsJSON }
         let current = run.currentProcessIdentifier.map(Int.init).flatMap { $0 > 0 ? $0 : nil }
-        var completed = run.observation.completing(
+        var observation = run.observations[spec.serverID] ?? ObservationBinding(sessionLabel: run.sessionLabel)
+        var completed = observation.completing(
             argumentsJSON: argumentsJSON, schemaJSON: spec.inputSchemaJSON, currentPID: current, toolName: spec.toolName
         )
+        try ObservationHandles.validateTarget(completed, schemaJSON: spec.inputSchemaJSON)
         guard spec.toolName != "list_windows",
-              let pid = run.observation.missingWindowPID(argumentsJSON: completed, schemaJSON: spec.inputSchemaJSON),
+              let pid = observation.missingWindowPID(argumentsJSON: completed, schemaJSON: spec.inputSchemaJSON),
               let lister = run.tools.first(where: { $0.serverID == spec.serverID && $0.toolName == "list_windows" }) else { return completed }
-        do {
-            let listArguments = run.observation.completing(
-                argumentsJSON: "{\"pid\":\(pid)}", schemaJSON: lister.inputSchemaJSON, currentPID: current, toolName: lister.toolName
-            )
-            let windows = try await ownedOperation(run: run) { [router] in
-                try await router.execute(spec: lister, argumentsJSON: listArguments)
-            }
-            try requireCurrent(run)
-            run.observation.absorb(resultJSON: windows, toolName: lister.toolName)
-            completed = run.observation.completing(
-                argumentsJSON: completed, schemaJSON: spec.inputSchemaJSON, currentPID: current, toolName: spec.toolName
-            )
-        } catch {
-            if Task.isCancelled || ActionErrorHandling.isCancellation(error) { throw error }
-            agentLog.info("Window lookup before \(spec.toolName, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
+        try run.budget.reserve()
+        stepIndex = run.budget.used
+        let listArguments = observation.completing(
+            argumentsJSON: "{\"pid\":\(pid)}", schemaJSON: lister.inputSchemaJSON, currentPID: current, toolName: lister.toolName
+        )
+        let request = UUID()
+        run.observationRequests[spec.serverID] = request
+        let windows = try await ownedOperation(run: run) { [router] in
+            try await router.execute(spec: lister, argumentsJSON: listArguments)
         }
+        try requireCurrent(run)
+        observation = try await processObservation(windows, spec: lister, request: request, focus: nil, run: run).binding
+        completed = observation.completing(
+            argumentsJSON: completed, schemaJSON: spec.inputSchemaJSON, currentPID: current, toolName: spec.toolName
+        )
         return completed
+    }
+
+    private func processObservation(_ json: String, spec: ActionToolSpec, request: UUID, focus: Set<String>?,
+                                    run: RunContext) async throws -> (binding: ObservationBinding, output: String?) {
+        let binding = run.observations[spec.serverID] ?? ObservationBinding(sessionLabel: run.sessionLabel)
+        let result = try await ObservationProjection.process(json: json, toolName: spec.toolName, binding: binding, focus: focus)
+        try requireCurrent(run)
+        run.refreshFocus()
+        guard run.observationRequests[spec.serverID] == request else {
+            throw ActionExecutionError.unsafeTarget("The observation changed. Inspect the target again.")
+        }
+        run.observations[spec.serverID] = result.binding
+        return result
     }
 
     /// A successful early step that carried out this clause. Matched by the action the clause
@@ -785,7 +1050,8 @@ final class AgentSessionController: ObservableObject {
     /// cannot start without its server.
     private func prepareExternalTools(for execution: CommandExecution, run: RunContext) async throws -> [ActionToolSpec] {
         do {
-            return try await ownedOperation(run: run) { [router] in try await router.prepareTools() }
+            let intent = HeuristicIntentExtractor.intent(for: execution.plan.command)
+            return try await ownedOperation(run: run) { [router] in try await router.prepareTools(for: intent) }
         } catch let error as ActionExecutionError where error == .noMCPServersEnabled || error == .noTools {
             try requireCurrent(run)
             guard NativeOpenAction.plansWithBuiltInTools(execution.plan.command) else { throw error }
@@ -796,16 +1062,31 @@ final class AgentSessionController: ObservableObject {
     }
 
     @MainActor
-    private func performStep(spec: ActionToolSpec, argumentsJSON: String, dictated: Bool = false, run: RunContext) async throws -> String {
+    private func performStep(spec: ActionToolSpec, argumentsJSON rawArguments: String, dictated: Bool = false, run: RunContext) async throws -> String {
         dispatchPrecondition(condition: .onQueue(.main))
         try requireCurrent(run)
+        if let failure = run.failedChange { throw failure }
+        run.refreshFocus()
         run.requestedToolCalls += 1
 
-        let argumentsJSON = try await completeArguments(argumentsJSON, for: spec, run: run)
+        let argumentsJSON: String
+        do {
+            argumentsJSON = try await completeArguments(rawArguments, for: spec, run: run)
+        } catch {
+            run.lastToolFailure = error
+            throw error
+        }
         try requireCurrent(run)
+        var targetSpec = spec
+        if let observation = run.observations[spec.serverID], spec.risk.meansChange {
+            targetSpec.observedTarget = observation.label(for: argumentsJSON)
+        }
+        let spec = targetSpec
         let cacheKey = "\(spec.id)|\(argumentsJSON)"
         let cacheable = !spec.requiresFreshObservation
-        if cacheable, let cached = run.toolResults[cacheKey] {
+        let reopensApp = spec.serverID == NativeOpenAction.serverID && spec.toolName == "open_app"
+        if cacheable, let cached = run.toolResults[cacheKey],
+           !reopensApp || cached.clauseIndex == run.clauseIndex || isFrontmostLaunch(cached.output) {
             apply(.toolReused(spec), run: run)
             return cached.output
         }
@@ -814,32 +1095,46 @@ final class AgentSessionController: ObservableObject {
             return launched.summary
         }
 
-        guard run.budget.consume() else { throw ActionExecutionError.stepBudgetExceeded }
+        if spec.risk.meansChange {
+            if let failure = run.lastToolFailure { throw failure }
+            guard !run.unconfirmedPrerequisite else {
+                throw ActionExecutionError.unsafeTarget("An earlier step had no confirmed result. The command stopped before making changes.")
+            }
+            try run.budget.checkControl()
+        }
+        try run.budget.reserve()
         stepIndex = run.budget.used
         apply(.toolStarted(spec), run: run)
         do {
+            let request = spec.compactObservation ? UUID() : nil
+            if let request { run.observationRequests[spec.serverID] = request }
             var output = try await ownedOperation(run: run) { [router] in
                 try await router.execute(spec: spec, argumentsJSON: argumentsJSON, dictated: dictated)
             }
             try requireCurrent(run)
-            if spec.compactObservation {
-                run.observation.absorb(resultJSON: output, toolName: spec.toolName)
-                output = ObservationProjection.compact(json: output, focus: run.focusTerms)
-                    ?? ActionResultText.truncate(output, limit: ActionResultText.modelLimit)
+            if let request {
+                let result = try await processObservation(output, spec: spec, request: request, focus: run.focusTerms, run: run)
+                output = result.output ?? ""
             }
             if spec.risk.meansChange { run.invalidateObservations() }
             if cacheable {
-                let reopensApp = spec.serverID == NativeOpenAction.serverID && spec.toolName == "open_app"
                 run.toolResults[cacheKey] = .init(output: output, mutating: spec.risk.meansChange,
-                                                  idempotent: !spec.risk.meansChange || reopensApp)
+                                                  idempotent: !spec.risk.meansChange || reopensApp, clauseIndex: run.clauseIndex)
             }
             if spec.serverID == NativeOpenAction.serverID, spec.toolName == "open_app", let launched = NativeLaunchedApp(summary: output) {
                 run.openedApps.removeAll { $0.processIdentifier == launched.processIdentifier }
                 run.openedApps.append(launched)
             }
+            run.lastToolFailure = nil
+            stepIndex = run.budget.used
             apply(.toolFinished(spec, output), run: run)
             return output
         } catch {
+            if spec.risk.meansChange {
+                run.invalidateObservations()
+                run.failedChange = error
+            }
+            run.lastToolFailure = error
             if !Task.isCancelled && !ActionErrorHandling.isCancellation(error) {
                 if let action = error as? ActionExecutionError, case .approvalDenied = action {
                     apply(.toolDenied(spec), run: run)
@@ -851,8 +1146,14 @@ final class AgentSessionController: ObservableObject {
         }
     }
 
+    private func isFrontmostLaunch(_ output: String) -> Bool {
+        guard let launched = NativeLaunchedApp(summary: output), let front = frontmostApp() else { return false }
+        return AppResolver.normalizedName(front) == AppResolver.normalizedName(launched.name)
+    }
+
     private func speculativeLaunch(satisfying spec: ActionToolSpec, argumentsJSON: String, run: RunContext) -> NativeLaunchedApp? {
         guard let prior = run.speculative, let launched = prior.launched,
+              run.clauseIndex == 0 || isFrontmostLaunch(launched.summary),
               spec.serverID == NativeOpenAction.serverID, spec.toolName == "open_app",
               case .openApp(let name)? = try? NativeOpenAction.decode(toolName: spec.toolName, argumentsJSON: argumentsJSON),
               let url = resolveApp(name) else { return nil }
@@ -864,6 +1165,7 @@ final class AgentSessionController: ObservableObject {
         dispatchPrecondition(condition: .onQueue(.main))
         try Task.checkCancellation()
         guard activeRun === run else { throw ActionExecutionError.cancelled }
+        try run.budget.checkDeadline()
     }
 
     private func ownedOperation<Value: Sendable>(
@@ -874,7 +1176,9 @@ final class AgentSessionController: ObservableObject {
         let task = Task { @MainActor [weak self] in
             guard let self else { throw ActionExecutionError.cancelled }
             try self.requireCurrent(run)
-            return try await operation()
+            return try await ActionDispatch.$budget.withValue(run.budget) {
+                try await ActionDispatch.$clauseIndex.withValue(run.clauseIndex) { try await operation() }
+            }
         }
         run.cancelOperations[id] = { task.cancel() }
         defer { run.cancelOperations[id] = nil }
@@ -927,6 +1231,10 @@ final class AgentSessionController: ObservableObject {
         run.cancelOperations.removeAll()
         for cancel in cancellations { cancel() }
         run.toolResults.removeAll()
+        if case .press = run.directStep {
+            guidance.onTargetLost = nil
+            guidance.dismiss()
+        }
         router.cancelPendingApprovals()
         audit.endTimeline()
         settings.isActionSessionActive = false
@@ -947,19 +1255,64 @@ final class AgentSessionController: ObservableObject {
         }
         self.phase = phase
         agentLog.info("Action session finished: \(String(describing: phase), privacy: .private)")
-        if !queue.isEmpty {
-            let next = queue.removeFirst()
-            startCommand(next.text, handoff: next.handoff)
-        }
+        startNextCommand()
+    }
+
+    private func startNextCommand() {
+        guard !queue.isEmpty else { return }
+        let next = queue.removeFirst()
+        startCommand(next.text, handoff: next.handoff, request: next.guidance, pid: next.pid)
     }
 
     @MainActor
     final class StepBudget {
+        let id = UUID()
+        let inputRevision = UserInputActivity.shared.actionRevision
         let limit: Int
+        let deadlineSeconds: Int
+        let deadline: ContinuousClock.Instant
         private(set) var used = 0
 
-        init(limit: Int) {
-            self.limit = limit
+        init(limit: Int, deadlineSeconds: Int = 180) {
+            self.limit = max(1, limit)
+            self.deadlineSeconds = max(minimumRunDeadlineSeconds, deadlineSeconds)
+            deadline = .now + .seconds(self.deadlineSeconds)
+        }
+
+        convenience init(settings: AppSettings) {
+            self.init(limit: settings.actionMaxSteps, deadlineSeconds: settings.actionRunDeadlineSeconds)
+        }
+
+        func checkDeadline() throws {
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else {
+                throw ActionExecutionError.runDeadlineExceeded(seconds: deadlineSeconds)
+            }
+        }
+
+        func checkControl() throws {
+            try checkDeadline()
+            guard inputRevision == UserInputActivity.shared.actionRevision else {
+                throw ActionExecutionError.unsafeTarget("You took control. The command stopped.")
+            }
+        }
+
+        func reserve() throws {
+            try checkDeadline()
+            guard consume() else { throw ActionExecutionError.stepBudgetExceeded }
+        }
+
+        func early<Value: Sendable>(
+            timeout: Int, operation: @escaping @MainActor @Sendable () async throws -> Value
+        ) async throws -> Value {
+            try reserve()
+            let remaining = ContinuousClock.now.duration(to: deadline) / .seconds(1)
+            let error: ActionExecutionError = remaining <= Double(timeout)
+                ? .runDeadlineExceeded(seconds: deadlineSeconds) : .timedOut
+            return try await AsyncTimeout.run(seconds: min(remaining, Double(timeout)), timeoutError: error) {
+                try Task.checkCancellation()
+                return try await operation()
+            }
         }
 
         var remaining: Int { max(0, limit - used) }

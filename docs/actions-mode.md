@@ -23,12 +23,77 @@ Intelligence is turned off, that tab explains how to enable it; on macOS
 versions that cannot run it, the tab is hidden and the rest of the app works
 normally.
 
+## Show Me
+
+Focus the window you want help with. Use the Actions shortcut and say
+**“Show me where to export”**, **“Where is the Share button?”** or
+**“Point to Print.”** For a keyboard-only request, choose **Show Me…** in
+the menu bar or expand the Actions pill and choose **Show Me…**. This ends
+voice capture. Type a label such as **Export** or a location question and
+press Return. Superkeet remembers the focused window before the text field
+takes keyboard focus. Text in this field can only locate controls.
+
+- A blue outline follows the matching control. Orange means it is disabled.
+  The outline lets clicks pass through to the app. Say **“the second one”**
+  or choose a number in the Superkeet card to highlight a match. This only
+  selects the control. Up to six matches are shown. For more, try a longer label.
+- If a command is inside a closed menu and the app exposes it, Superkeet can
+  outline the menu heading and show a path such as **File › Export…**.
+  The menu stays closed.
+- The highlight clears when you change apps or focused windows, start another
+  command, dismiss the result or press Escape. One match stays visible for
+  15 seconds. The choice card allows 30 seconds. Escape also stops listening.
+- The location request stays local. Superkeet uses macOS Accessibility to read
+  control labels and positions. It does not capture screenshots, read field
+  values, invoke the planner, run MCP tools or fall back to web search.
+  Enable **System Settings → Privacy & Security → Accessibility → Superkeet**
+  if prompted. Custom-drawn controls, very large trees and apps that omit
+  accessible labels or geometry may have no usable match.
+- Ask about one control at a time. A request starting with “Show me where”
+  is handled as a single question, even when more commands follow it.
+  “Show me Calendar” still opens an installed app after the transcript is final.
+
+### Guide and correct
+
+Once you have a highlight, speak another command or choose **Type a follow-up…**
+in the card and press Return. This field accepts the follow-ups below and
+numbered choices. For a new task, use the Actions shortcut or keep speaking
+in a listening session.
+
+- **“The other one”** or **Other match** switches between two results after
+  you pick one. With more possibilities, “the other one” brings back the
+  numbered choices. Changing the selection cancels a pending click approval.
+- **“Click it”** or **Review click…** asks for one-time approval, even with
+  **Just Do It** enabled. Disabled controls and closed menu hints are for
+  guidance only. Before sending a single Accessibility press, Superkeet
+  rechecks the app, focused window, original control, label, position,
+  enabled state and intervening input. If the highlight expires or changes,
+  ask again. Superkeet never clicks coordinates or retries the press. A
+  successful press means the app accepted the request. Check the result in
+  the app. The press audit entry omits the control label.
+- **“Wait”** or **“hold on”** cancels pending work, clears the queue and
+  forgets the previous target. A listening session stays open for your next
+  direction. Nothing resumes automatically. **“Stop”** or **“stop all”**
+  also ends listening. An action already sent to an app can still take effect.
+- **“Actually use Safari”** cancels pending work and queued commands. If a
+  single URL or web search you requested is awaiting approval, naming a
+  recognized browser redirects it through the usual approval policy. The
+  old approval no longer works. Otherwise Superkeet opens the named app.
+  Use an installed name or known alias. Uncertain matches stop the correction.
+
+These phrases work as standalone commands. For example, “type wait” still
+types the word. When live transcripts are available, a current stop or wait
+phrase can cancel work after 300 ms of silence, even during approval. Presses
+and replacements wait for the final command.
+
 ## How it works
 
 ```text
 Run an Action hotkey (default ⌥⇧Space)
     └── Speech → Parakeet (local, unchanged)
             └── AgentSessionController
+                    ├── ActionSteering     → local corrections and interruptions
+                    ├── ShowMeController   → read-only lookup and separately approved presses
                     ├── NativeActionExecutor → simple app/URL opens via NSWorkspace
                     ├── Intent router      → reads loosely worded clauses (optional)
                     ├── MCPClientManager   → local MCP server processes (stdio)
@@ -73,7 +138,7 @@ connection, or planner call:
 
 - `open discord`
 - `let's open Helium browser` (lead-ins such as “let's”, “please”, “can you”,
-  “I want to” are ignored; “pull up”, “fire up”, “start”, “show me” also open)
+  “I want to” are ignored; “pull up”, “fire up” and “start” also open)
 - `switch to Notes` (opening a running app brings it forward and restores
   minimized windows)
 - `open Helium and go to youtube.com`
@@ -112,7 +177,9 @@ Compound requests such as `open Helium and summarize the page` run the open nati
 and use the planner for the remaining task, with the compact built-in tools
 available first. `open Chrome and search for Morgan Freeman` needs no planner at
 all: both steps are native. Open targets are resolved, including sound-alikes,
-before launching. An unresolved name uses a Google “I'm Feeling Lucky” URL;
+before launching. Without a current app, an unknown name stops the command
+locally. Say “search for” to search the web or name a website explicitly.
+For example,
 `open the Hacker News website` is one native URL open. If a current or carried
 app exists, an unresolved target such as `open Saved Messages` goes straight to
 the planner with that app as context. An explicit `website`, `site`, or `page`
@@ -154,14 +221,15 @@ digits, return, tab, space, delete, escape, arrows, F-keys, with cmd/shift/
 option/control). ⌘N and ⌘T only create something new, so like app/URL opens
 they run without asking under the default policy. Every other chord requires
 approval under the default policy, with an intent such as `Press ⌘S in Notes`.
-“Just Do It (YOLO)” runs all of them automatically because they are classified
-as mutating, not destructive.
+Return shortcuts require confirmation even under Just Do It, except for the
+Photo Booth shutter recipe.
 
-⌘N then waits until the app shows a window it did not have before the key, up to
-one second, because the next step (typing the title, say) would otherwise land
-before the document exists. A window that never appears does not fail the step.
-Some apps make the new item inside the window they already have, so the press
-still succeeds and the wait is logged.
+Before sending ⌘N, Superkeet subscribes to Accessibility notifications for
+the target app. It checks immediately after the shortcut and again on a
+notification. A timer covers apps that omit notifications. A new window or
+a change of editor or caret in the same window must appear within one second
+before another edit can run. A notification alone cannot authorize typing.
+Superkeet also listens for app activation when bringing an app forward.
 
 Common verbs never reach the model. `NativeAppRecipe` maps them straight to
 the standard shortcut for the app the step refers to:
@@ -186,8 +254,13 @@ exactly one ⌘N in Notes.
 
 The fourth built-in tool, `type_text {app, text}`, types dictated words into a
 running app at its insertion point with synthetic Unicode key events (the same
-path automatic paste uses), in 20-character chunks with a Return press per new
-line. Like `open_app`, it runs **without asking under the default policy**: the
+path automatic paste uses). Superkeet checks the frontmost process, focused
+window, editable control and user input between chunks of up to 20 UTF-16
+units. It sends newlines as text in multiline fields. It checks the selection
+after each chunk without reading the document. If focus changes, the user
+takes over or the caret fails to advance as expected, typing stops. Some text
+may already have landed. Check the field before continuing. Under the default
+policy this runs without asking when the
 user just dictated the words and named the app. `NativeTypeRecipe` maps the
 common phrasings straight to it, so “make the title say hello” never reaches
 the model:
@@ -232,13 +305,15 @@ Active-tab requests are never split. A single-step command behaves exactly as be
 Each step is then carried out in order, trying the cheapest route first:
 
 1. **Already done.** If an app launched while the user was speaking
-   (Instant App Launch) and the step just names that app, it is skipped.
+   (Early actions) and the step just names that app, it is skipped.
 2. **Native open.** `open ‹app›` / `go to ‹url›` run through the built-in tools.
    A URL step with no browser uses the browser an earlier step opened.
 3. **Shortcut recipe.** See the table above.
-4. **Intent router.** A clause no route above recognised is read once by the
-   router chosen in Settings ▸ Actions (see “Loosely worded commands”). If its
-   reading resolves to a built-in action, that action runs like a native route.
+4. **Intent router.** The router chosen in Settings ▸ Actions reads ambiguous
+   requests that might match a built-in action. Clicks, scrolling, screen
+   inspection, active-tab commands, playback and direct factual questions
+   skip this model call and go to the planner. Standalone follow-ups and
+   interruptions are handled locally before routing.
 5. **Planner.** Everything else goes to the on-device model in a **fresh
    session per step**, with `ActionPlanContext` appended to its instructions:
    the full command, which step this is, what earlier steps did, and which apps
@@ -274,8 +349,8 @@ redo, select all, quit, something else, or nothing) and which words it is about.
 trust it:
 
 - **Typed text, a search and a site must be words the speaker said**, in order.
-  The action then runs on the speaker's own spelling, so it is dictated in the
-  same sense as a native route's and follows the same approval rules. A model
+  The router preserves the speaker’s spelling. A model-selected web destination
+  follows the planner’s approval rules. A model
   that offers to type “New Document” for “start a fresh document” is ignored.
 - **The words the request is about never start where the request starts.** A
   small model sometimes returns the whole sentence; “Summarize this page” is not
@@ -287,33 +362,40 @@ trust it:
 - A clause read as nothing is dropped (**Nothing to do.**). Anything unresolved
   goes to the planner as before.
 
-The router is asked only after the transcript is final, for clauses the native
-routes left, and is loaded when a command starts being spoken. If Apple
-Intelligence is unavailable or Ollama is not running, the clause is planned.
+With Early actions and the on-device router enabled, Superkeet can begin
+classifying an unresolved single clause during a pause of at least 300 ms
+once recognition has caught up. Classification alone can never dispatch a
+tool. A transcript revision cancels the prediction. The final command checks
+the clause, router, foreground process, app name and user input before reusing
+the reading. Ollama only receives final clauses. The recording endpoint and
+the rules for early edits stay the same.
 
-`ParaphraseCoverageTests` scores routing against
-`Tests/Fixtures/paraphrases/commands.json`, 71 single commands of which 48 were
-written as a person would say them before the routes were read. The native
-routes alone pass 51 (all 23 documented phrasings, 28 of the 48 natural ones).
-With either router behind them, 66 pass. Two of the on-device router's readings
-were wrong actions (⌘W for “get out of Spotify”, which asks first, and opening
-Spotify for “play my workout playlist”); two of `clef-flash`'s were (a narrower
-search, and typing the quoted part of a reply request). Re-run with
-`SUPERKEET_FM_LIVE_TESTS=1` or `SUPERKEET_OLLAMA_LIVE_TESTS=1 swift test
---filter IntentRouterLiveTests`; reports land in `.build/paraphrase-coverage/`.
+“Put hello world in there” uses the current field. To include “in there” as
+part of the text, quote the whole phrase. “Title this one grocery list” types
+“grocery list”. “Get out of Notes” uses the usual quit approval policy when
+the name matches a running app exactly.
+
+The 71-command fixture in `Tests/Fixtures/paraphrases/commands.json` covers 23
+documented and 48 conversational requests. A local run scored 56/71 with
+native routing alone and 71/71 with the on-device router, which was asked
+17 times. These are regression cases, including phrases used to refine the
+routes. A correct handoff to the planner counts as a routing success.
+The test never acts on the desktop. Reproduce it with
+`SUPERKEET_FM_LIVE_TESTS=1 swift test --filter testOnDeviceRouterOnParaphrases`.
+Reports land in `.build/paraphrase-coverage/`.
 
 ### Approving a whole plan
 
 Choose an approval policy in **Settings ▸ Actions ▸ Safety ▸ Approval**:
 
 - **Only Ask Before Changes** (default) runs read-only tools, the built-in
-  `open_app` / `open_url` tools, and the ⌘N / ⌘T shortcuts automatically. Other
+  `open_app` tool, explicit URLs, dictated typing and ⌘N / ⌘T automatically. Other
   mutating and destructive tools require approval.
 - **Ask Before Every Tool** requires approval for every tool call, including
   read-only tools and the built-in opening tools.
-- **Just Do It (YOLO)** runs read-only and mutating tools automatically.
-  **Destructive tools still require approval.** A plan of app opens and keyboard
-  shortcuts therefore runs without a plan card.
+- **Just Do It (YOLO)** runs routine changes automatically. Destructive tools,
+  unidentified clicks, sensitive controls and Return outside the Photo Booth
+  recipe require review.
 
 The picker sits directly under the Actions Mode toggle in Settings ▸ Actions and
 on the Actions step of onboarding. The menu-bar **Auto-Approve Actions** item
@@ -347,9 +429,9 @@ Approve this plan?          “open the notes app and save it”
 - **Deny** (Escape) stops the command: “The plan was not approved, so no further
   steps ran.” An app that opened while you were speaking stays open.
 
-An open-only plan skips the card under the default policy, and adding a
-`press_shortcut` step other than ⌘N / ⌘T makes it ask. Under “Just Do It”, only a
-predictable destructive step requires a plan card. A plan made only of model-driven steps
+An open-only plan skips the card under the default policy. A predictable
+step that requires approval under the chosen policy triggers a plan card.
+A plan made only of model-driven steps
 runs straight away, since the card could not pre-approve anything; its later
 tool calls still follow the policy. Single-step commands never show a plan
 card. Plan decisions are written to the action log as
@@ -357,20 +439,22 @@ card. Plan decisions are written to the action log as
 
 ### Approve similar
 
-A tool-call approval offers **Approve Similar** (⇧Return) when the call is
-“changes state” (never destructive) and names an app or process — `app`,
-`browser`, `pid`, `bundle_id`, or a browser page id. It approves the call and
-lets the same tool run again for the same target during this command without
-asking, so a model that clicks three controls in Notes asks once. Grants are
-forgotten when the command ends. Calls that ran under a grant are logged as
-`succeeded (pre-approved)`.
+**Approve Similar** is limited to scrolling on the same target for the
+current command. Approving a click, shortcut or text edit grants no access
+to other controls or arguments. A destructive hint takes precedence over a
+read-only hint, including for clicks. Named destructive, payment, sending
+and permission tools also require review under **Just Do It**. The approval card
+shows the control label when available. Unidentified clicks and clicks with
+sensitive labels such as “Delete” require review even under automatic approval.
+Labels and tool names are heuristics and cannot predict every side effect.
 
 ### Chaining commands
 
 Inside a listening session no key is needed: each pause hands the utterance to
 the runner and the microphone reopens as soon as the engine is idle again, so
-the next command can be spoken while the previous one still runs. Utterances
-queue in arrival order like any other command. `ListeningSessionController`
+the next command can be spoken while the previous one still runs. New tasks
+queue in arrival order. Corrections and interruptions take priority over
+the queue (see [Guide and correct](#guide-and-correct)). `ListeningSessionController`
 owns the session, and `TakeEndpoint` decides when a pause ends a take. The engine
 sends a `tick` event about every 0.5 s of audio, carrying `trailing_silence_ms`,
 the silence its voice-activity detector measured at the end of the audio so far.
@@ -416,16 +500,14 @@ addition to the active one. If the queue is full, the newest command is dropped
 and the activity log notes which command was skipped.
 
 The next command starts immediately when the current one finishes or fails.
-Each command gets its own approval grants, result cache, step budget, and
-deadline; time spent waiting does not count toward that deadline. Errors remain
-visible in Settings, and tool outcomes remain in the action log. The working
-and result cards show waiting commands as **Next: “open Notes”** rows.
+Each command has a separate approval scope, cache, step budget and
+deadline. A command that has already started executing while you speak
+keeps the same budget and deadline at handoff. Idle listening has no deadline.
 
-**Escape** stops the active run, cancels a next command still being recorded or
-transcribed, and clears the queue. Instant App Launch can still open an app
-while you speak a queued command; that command reuses its early launch when it
-starts. Start and stop each recording with the shortcut — listening is not
-automatically re-armed after a command.
+**Stop All**, **Escape** and disabling Actions end listening, discard the
+pending command recording, dismiss approvals, cancel active work and clear
+the queue and carried target. An action already sent to an app can still
+take effect. The listening shortcut can still finish a pending utterance.
 
 ### The checklist
 
@@ -451,8 +533,7 @@ How the lines are made:
   **Opened TextEdit**, then **New document** for the ⌘N pressed at “create a new
   document”. When the final transcript arrives, the clause that names the same
   action adds no second line, whether it matches the early launch or an early
-  step. An early action that failed is not listed; the command does it again and
-  its line reports the result.
+  step. An early failure stops dependent work and appears as a failure.
 - **Steps Superkeet carries out itself** read in the past tense once they worked
   (**Opened TextEdit**, **New document**, **Save in Notes**, **Typed “hello”**,
   **Searched for “cats” in Safari**). The launched app's real name replaces the
@@ -461,9 +542,10 @@ How the lines are made:
 - **Planned steps** get one line per clause, titled with the clause in sentence
   case after lead-ins are dropped (“can you create a new document” becomes
   **Create a new document**), with a spinner while the on-device model works. The
-  model's tool calls are not listed. A tool that fails puts its first sentence
-  under the line and turns it orange; a later tool call that works turns it back.
-  A denied tool gives **Not approved**.
+  model's tool calls are not listed. A reply without any tool results is shown
+  without a completion check. Further changes wait for a new command.
+  A failed read can recover with a successful read. A failed change stops the
+  command. A denied tool gives **Not approved**.
 - Long runs fold older lines into “… n earlier”.
 
 The result card shows the lines and nothing more when they already say what
@@ -471,8 +553,7 @@ happened. It adds text above them in two cases: the planner's own answer to a
 planned step (“I couldn't find any active title that says hello.”), and a
 failure no line explains, such as **No MCP servers are enabled** with its
 Settings hint. A raw tool message like `Opened TextEdit (pid 4039, …)` is never
-shown. The action log keeps the detailed record, including tool names, ids, and
-“… while you were speaking”.
+shown. The action log keeps command and clause identifiers and outcomes.
 
 In code, `ActionChecklist` records `ActionLine` values as the command runs
 (`AgentSessionController` begins a line for each clause that does work and
@@ -505,8 +586,7 @@ again. When the planner answers in words, the pill shows the first sentence for
 about 5 s, without a check. Approval requests and plan cards always open the
 full card, which takes keyboard focus, and the pill returns once you answer.
 Click the pill or “…” to open the card with the transcript and checklist, and
-the ⌃ button to go back. The stop square stops the running command, or stops
-listening if nothing is running. Turn off **Settings ▸ Actions ▸ Compact pill
+the ⌃ button to go back. The stop square stops the command, listening and queued work. Turn off **Settings ▸ Actions ▸ Compact pill
 under the notch** to always use the card. Render the pill states with
 `SUPERKEET_RENDER_HUD=1 swift test --filter ActionPillRenderTests` (writes
 `.build/hud-renders/pill-*.png`). The rest of this section describes the card.
@@ -530,7 +610,7 @@ with a spinner, then **Opened Notes** with a grey ✓, beneath the words.
 
 If an approval, plan, working, or outcome card is already showing, a compact
 **Listening: …** footer displays the next command being heard. Live text works
-with Instant App Launch turned off, using either Parakeet's interim text or the
+with Early actions turned off, using either Parakeet's interim text or the
 Apple speech fallback. When no action is running, the menu bar also shows
 **Listening…** with a blue waveform icon.
 
@@ -542,6 +622,18 @@ Partial-text updates do not restart that timer. Failure cards stay until
 dismissed or replaced by the next command.
 
 ### Compact observations
+
+Structured screen results are encoded and processed off the main thread.
+One decoded snapshot supplies both the control handles and the ranked text.
+A newer observation from the same server, a change of focus, user input or
+a mutation invalidates an outstanding snapshot.
+
+To time binding and projection, run
+`SUPERKEET_ACTION_BENCHMARKS=1 swift test -c release --filter testObservationLatency`.
+The test reports median and p90 across 25 samples per size after three warmups.
+It repeats rows of a recorded Notes fixture to exercise larger trees. Capture,
+transport, speech recognition and the visible effect are outside this test.
+The live parity procedure is in [the measurement plan](plans/actions-live-parity.md).
 
 Computer-use observations are far too large for the model: a real
 `get_window_state` for Notes is 185 KB of JSON (363 elements, ~100 menu items,
@@ -565,7 +657,7 @@ retry error and never enters the clipboard/paste path.
 ### Live command recognition
 
 Historically Parakeet returned text only after a recording stopped, so nothing
-could react while you were still speaking. The live HUD and Instant App Launch
+could react while you were still speaking. The live HUD and Early actions
 use interim text, which Superkeet takes from one of two recognisers behind the
 `PartialTranscriptSource` seam, chosen per recording by `PreferredPartialSource`:
 
@@ -578,7 +670,7 @@ use interim text, which Superkeet takes from one of two recognisers behind the
    final text; there is no second microphone consumer, no second speech model,
    and it works on every macOS version Superkeet supports. Command Mode requests
    partials whenever Actions Mode is enabled and an interim source is available,
-   even with Instant App Launch off. Ordinary dictation does not request them.
+   even with Early actions off. Ordinary dictation does not request them.
 2. **Apple's on-device `SpeechAnalyzer`** (`SpeechAnalyzerPartialSource`, macOS
    26) as the fallback while the daemon is not running yet or is a protocol-1
    engine. `MicrophoneTapHub` owns one `AVAudioEngine` input tap that the
@@ -589,9 +681,9 @@ use interim text, which Superkeet takes from one of two recognisers behind the
 
 Both deliver cumulative `PartialTranscript` values (running text, a final flag,
 a sequence number) to `SpeculativeLaunchCoordinator`. It publishes the live text
-for the HUD and passes it to the detector only while Instant App Launch is
+for the HUD and passes it to the detector only while Early actions is
 enabled. The final transcript always comes from Parakeet's `complete` event.
-Settings ▸ Actions ▸ Instant App Launch shows which recogniser the next recording
+Settings ▸ Actions ▸ Early actions shows which recogniser the next recording
 would use.
 
 Interim text from the engine is advisory: it is decoded from audio no committed
@@ -647,11 +739,10 @@ resolves and nothing speculative runs.
 
 #### Instant app launch
 
-**Settings ▸ Actions ▸ Instant App Launch** (on by default when Actions Mode is
-on) turns the detector's decision into an action. It is separate from the tool
-approval policy: when enabled, early launches happen directly and reusing them
-does not ask again. `SpeculativeLaunchCoordinator` listens from the moment a
-Command Mode recording starts:
+**Settings ▸ Actions ▸ Early actions** controls launches, navigation and
+early edits. The main switch and both sub-options default to on. Each dispatch
+rechecks the settings and approval policy. Ask Before Every Tool prevents
+all early effects.
 
 1. `ParakeetService.startRecording` calls `begin(sessionID:)` when Command Mode
    is armed. The coordinator starts the interim-text source and creates a
@@ -670,14 +761,11 @@ Command Mode recording starts:
 4. When the final transcript arrives, `take(sessionID:)` stops listening and
    hands the launch to `AgentSessionController`, which waits for macOS to
    report the launch, adds “Opened Notes while you were speaking” to the
-   activity log, and satisfies any later `open_app` call that resolves to the
-   same bundle from that launch instead of opening the app again. “Open the
-   Notes app” therefore finishes with no approval and no second launch; “open
-   the Notes app and create a new note” plans the second clause with Notes
-   already open.
+   activity log, and skips the corresponding clause. A later request for the
+   same app checks whether it is still in front before reusing the launch.
 5. Cancelling or failing the recording calls `end(sessionID:)`: listening stops
-   and nothing is handed over. A launch already dispatched to macOS is left to
-   finish and is still audited; it is never undone.
+   and nothing is handed over. Outstanding tasks are cancelled. A launch
+   already sent to macOS might still complete.
 
 Measured with the recorded recogniser output for “open the notes app and create
 a new note” (2.23 s of speech), Notes launches about 1.14 s in with the default
@@ -753,12 +841,10 @@ for opens only, without a glued-on reaction (“open up x.com Nice”). The spli
 likewise starts a new clause at a request that follows a few context or garbled
 words (“… and inside this new note let's make the title say hello”).
 
-Opens and URLs run early under the same Instant App Launch toggle as the
-launch; shortcuts and typing run early only when the approval policy would not
-have asked about them anyway (⌘N, ⌘T and `type_text` under the default policy;
-everything mutating under Just Do It; nothing under Ask Before Every Tool).
-Each early step is written to the action log with outcome `speculative` and the
-clause number.
+The two optional switches let you keep app launches while deferring web
+navigation or edits until the final transcript. Shortcuts outside the early
+allowlist wait even in Just Do It mode. Each early step shares the command
+identifier, step limit and deadline with the final transcript.
 
 For “open the Notes app and create a new note and make the title say hello and
 open Safari”, Notes launches at “and”, ⌘N is pressed when “and make” arrives,
@@ -769,7 +855,7 @@ and the steps to `AgentSessionController`, which waits for them, logs what ran
 marks the matching clauses as already done instead of repeating them: matched by the action the final
 clause maps to, then by its words, then, for steps inside an app, by position
 and tool, because repeating a shortcut or typed text would do it twice. A step
-that failed early is simply done again by the command.
+that fails early stops the command and is never retried automatically.
 
 Typing is the one step whose words can still change after it ran, since the
 speaker may add to the sentence. `EarlyTypingReconciliation` compares what was
@@ -810,6 +896,14 @@ runs with the built-in tools alone, and a request it answers without acting ends
 with a hint to turn a server on (see “Built-in app and URL opening”). Only an
 active-tab request stops with **“No MCP servers are enabled”**.
 
+Servers connect concurrently. A command joins a handshake already in progress
+and waits up to 1.5 seconds for discovery. A slow connection can finish in the
+background for the next command. A ready desktop server that supports the
+requested screen operation can satisfy discovery immediately. Active-tab
+requests require exactly one enabled Chrome DevTools provider. Failed
+connections wait ten seconds before an automatic retry. **Reconnect** or
+**Test** retries immediately. Tool listing has its own ten-second timeout.
+
 ### Result reuse and live observations
 
 Within one command, an identical tool call (same tool, same arguments) reuses
@@ -823,7 +917,9 @@ its earlier result instead of running again. Two rules keep that cache honest:
   apps, windows, and pages change between calls without any Superkeet action.
 - Every successful state-changing tool drops all cached read-only results, so an
   observation taken before a click is never served after it. Mutation results
-  stay cached: an identical mutation is reused, never repeated.
+  stay cached within the current step. A later step can repeat a requested
+  change. Element handles are scoped to the server, session, process, window
+  and snapshot. A change, reconnect or user takeover invalidates stale targets.
 
 ### Planner tool selection
 
@@ -834,11 +930,19 @@ screen-reading favor accessibility observations. Common description words such
 as “open”, “and”, “the”, and “com” do not inflate relevance. Equal scores use
 stable tie-breaks, and round-robin ordering keeps enabled servers represented.
 
-Each tool bridge caches its parameter schema. Object/enum type names are derived
-deterministically from the tool namespace and property path. Parameter
-descriptions retain up to 90 characters, while the tool summary is capped at
-140 characters. The fallback token estimate uses these same clipped descriptions
-and schema shapes; macOS 26.4+ measures the framework's actual token cost.
+For clicks, scrolling and screen reads, the planner narrows a recognized
+desktop inventory to relevant tools. Direct fact questions such as “What time
+is it in Tokyo?” only get read-only tools. Without a usable source, Superkeet
+reports that it could not verify the answer.
+
+The planner stops building bridges after 40 usable tools. Bounded caches keep
+immutable parameter schemas and measured token counts across requests. Each
+command binds its own connection and execution callback. Overlapping tool
+names get distinct model names. Parameter descriptions retain up to 90
+characters and tool summaries up to 140. On macOS 26.4 and later, one token
+measurement suffices when all candidates fit. On overflow a binary search
+finds the longest ranked prefix that fits. Older systems estimate the cost
+from the projected schema and clipped descriptions.
 Nullable type arrays preserve the underlying scalar/object/array type; 26.4+
 also represents explicit null, while 26.0–26.3 generate the permitted non-null
 type without dropping required fields.
@@ -971,13 +1075,9 @@ changed.
   `get_window_state` requires a `window_id`; when a call needs one Superkeet has
   not seen for that app, or the model supplies an id absent from the app's
   `list_windows` / `get_window_state` observations, Superkeet runs `list_windows` for the pid itself
-  (outside the step budget) and completes the call, instead of letting the
-  model's first observation fail and cost a planning round trip. Every tool that
-  accepts `session`, including the automatic window lookup, receives the same
-  per-command label such as `sk-1a2b3c4d`. If a call reports that its session has
-  ended, Superkeet calls `start_session` with that id once and retries the call
-  within its existing timeout. Failed
-  structured tools now keep their error text in the action log.
+  and charges the lookup to the command. The same per-command session label
+  travels with the observation and the lookup. Only a read can retry after a
+  session ends. Starting the session and retrying each consume another step.
 - Housekeeping tools (`check_permissions`, `check_for_update`,
   `get_cursor_position`, recording, session, cursor-theme, config and
   `kill_app`) are withheld from every plan (`ActionToolFilter.housekeepingNames`);
@@ -1014,39 +1114,35 @@ Notes:
 
 | Control | Default |
 |---|---|
-| Approval | **Only Ask Before Changes** — read-only tools, built-in `open_app` / `open_url` calls, and ⌘N / ⌘T shortcuts run automatically; other state-changing tools ask. Settings also offers **Ask Before Every Tool** and **Just Do It (YOLO)** |
+| Approval | **Only Ask Before Changes** allows reads, opening apps, explicit URLs, dictated typing, ⌘N and ⌘T automatically |
 | Ask Before Every Tool | Optional; confirms every tool call, including read-only tools and built-in app/URL opens |
-| Just Do It (YOLO) | Optional; read-only and mutating tools run automatically, but destructive tools still require approval. The menu-bar **Auto-Approve Actions** toggle selects this policy; turning it off restores the asking policy that was active before |
+| Just Do It (YOLO) | Runs routine changes automatically. Destructive tools, unidentified clicks and sensitive controls still require approval |
 | Plan card | Shown only when a predictable native step requires approval; **Approve All** pre-approves the exact native steps shown, **Step by Step** applies the selected policy per call, **Deny** stops that command |
-| Approve similar | Per-command grant for the same “changes state” tool on the same app or process; never offered for destructive tools; cleared when the command ends |
-| Instant app launch | On. Opening or activating an installed app named while speaking runs without approval; the later `open_app` call reuses it. Turn off under Settings ▸ Actions ▸ Instant App Launch |
-| Keyboard shortcuts | `press_shortcut` is “changes state”; ⌘N / ⌘T run without asking by default, every other chord asks (`Press ⌘S in Notes`). Only a fixed key table is allowed; nothing is sent unless the target app is frontmost |
-| Typing | `type_text` is “changes state” and exempt like `open_app`: the user dictated the words and named the app. Up to 4,000 characters; nothing is typed unless the target app is frontmost |
-| Native clauses while speaking | Apps open early on their first unambiguous sighting under Instant App Launch, and pages once their sentence ends; shortcuts, searches and typing run early once the sentence ends in 300 ms of measured silence, and only when the policy would not ask about them. The command recognises them as done rather than repeating them, and types only what the final transcript adds to early typing |
+| Approve similar | Scrolling on the same target, limited to the current command |
+| Early actions | On by default. Web navigation and editing have separate switches. Ask Before Every Tool disables early dispatch |
+| Keyboard shortcuts | Only a fixed key table is allowed. The target app must be frontmost |
+| Typing | Up to 4,000 characters in a focused, non-secure text control. Caret movement is checked after every chunk |
 | Listening session | Only while the pill is up. One press opens it, the shortcut or Escape closes it, two failed takes or a stopped engine close it, and the microphone is never open outside it |
-| Interaction tools | `click`, `type_text`, `press_key`, `hotkey`, `scroll`, `drag`, `set_value` and similar are “changes state” even when a server annotates them destructive |
+| Interaction tools | A destructive hint always requires approval. Ordinary UI interactions count as changes even if a server calls them read-only |
 | Loosely worded commands | A router reads clauses the native routes left (on-device model by default; Off and a local Ollama decision model in Settings). Its reading runs only as a built-in action whose typed text, search or site the speaker said; everything else goes to the planner |
 | Planner sampling | Greedy, so the same sentence plans the same way every time. The planner and the router are loaded when a command starts being spoken |
-| Latency | Every action-log entry carries `sinceCommandMs` (from the recording start when live text was flowing, else the run start) and `durationMs` for the call itself |
+| Latency | The log records elapsed time when a timeline is active. Calls through the tool router also record duration |
 | Concurrent approvals | FIFO queue; each request receives its own approve/deny decision |
 | Command queue | Up to three waiting commands, run in arrival order as the active command finishes; **Escape** stops the run and clears the queue |
 | Risk source | MCP tool annotations (`readOnlyHint`, `destructiveHint`), with a conservative name fallback for observation tools (`list_apps`, `get_app_state`, `list_pages`, `take_snapshot`, …) |
 | Step budget | 12 tool calls per command |
 | Per-tool timeout | 120 seconds |
-| Command deadline | 180 seconds from the start of each command, excluding time in the queue and independent of the per-tool timeout; a stalled run is stopped and its pending approvals denied |
-| Tool result size | 500-character redacted audit details, 800 characters fed back to the planner; projected observations read complete structured results up to 1 MB |
+| Command deadline | 180 seconds from the first early action or the start of final execution, including time spent waiting for approval |
+| Tool result size | 800 characters fed back to the planner; projected observations read complete structured results up to 1 MB |
 | Tool count | Up to 40 tools per plan, further limited to what fits the model context |
 | Argument size | Up to 64 KB per call |
 | URL arguments | Bare domains (for example `youtube.com`) are upgraded to `https://` before a tool runs |
 | Browser choice | Naming a browser other than Chrome withholds the Chrome DevTools tools so the named browser is used |
-| Audit log | On (`action-audit.log`), arguments and details redacted |
+| Audit log | On (`action-audit.log`), metadata only |
 
-A tool with `readOnlyHint: true` is treated as read-only, as is an observation-style
-tool that declares no behavior hints (for example `list_apps` or `get_app_state`).
-A `destructiveHint: true` marks a tool destructive; anything that actually changes
-state is mutating. An explicit `readOnlyHint: false` always wins over the name
-fallback. Approvals show a concise intent (for example, `Run: open -a Helium`) with
-full arguments behind **Details**.
+Destructive hints take priority. An observation-style name with no behavior
+hints defaults to read-only. Explicit mutating hints override that fallback.
+Review the full arguments behind **Details** before approving a change.
 
 Concurrent tool calls wait in the approval queue instead of being automatically
 denied. Cancelling a waiting call removes just that request; cancelling the
@@ -1078,23 +1174,21 @@ before its worker drains the audio, so Superkeet now probes `status` for up to
 1.5 s (`EngineCancelPolicy`) and restarts only if the engine never returns to
 idle.
 
-MCP connection attempts have their own ownership tokens. Reconnect, cancellation,
-and disconnection invalidate older attempts; late inventories and process-exit
-callbacks can only affect the connection that produced them.
+Reconnect and disconnection invalidate older MCP connection attempts. A late
+inventory or process exit can only affect the connection that produced it.
+Cancelling a command ends its wait for discovery. Other callers can still
+use the shared connection when it finishes starting.
 
 ## Privacy
 
 - Planning runs **entirely on-device** through Apple Intelligence. Prompts and
   tool results are not sent to a cloud model.
-- The audit log lives at
-  `~/Library/Application Support/Superkeet/action-audit.log` and redacts
-   sensitive-looking argument keys (tokens, passwords, secrets, authorization,
-   cookies, and similar), UI text/value/label fields, plus bearer/key-value
-   secrets inside retained strings and tool output. Redaction precedes audit
-   detail truncation.
-- Ordinary `title` and `query` arguments remain readable for troubleshooting,
-  including nested values. Secret-bearing values are always masked, including
-  quoted values.
+- New entries in `~/Library/Application Support/Superkeet/action-audit.log`
+  keep tool and server names, command and clause identifiers, outcome, timing
+  and limited metadata such as native app name, plan size or text length.
+  Typed text, URLs, queries, plan summaries, tool output and errors are omitted.
+  Existing entries remain until cleared or rotated. The HUD can still show
+  the command, typed text and answer.
 
 ## Known limitations
 
@@ -1111,10 +1205,10 @@ callbacks can only affect the connection that produced them.
   condensed record. An overflow before any tool ran retries with a smaller tool
   set. If it still cannot fit, it explains the overflow and suggests a narrower
   request or fewer enabled servers.
-- **The router is a small model.** It reads about nine in ten held-out commands
-  correctly and is sometimes wrong. The resolver keeps a wrong reading from
-  typing, searching for or opening words nobody said, but it cannot stop a
-  wrong kind: a clause misread as “new item” presses ⌘N.
+- **The router can misread a new phrase.** The resolver checks the words used
+  for typing, searches and websites. A wrong action can still use those words
+  or trigger a shortcut. For example, a request misread as “new item” can
+  press ⌘N. The phrase fixture measures routing on known examples only.
 - **macOS 26 only.** Actions Mode is unavailable on earlier macOS versions.
 - **User-installed tooling.** Superkeet does not bundle Node, Python, or MCP
   servers.

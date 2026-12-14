@@ -11,6 +11,8 @@ struct ActionAuditEntry: Codable, Equatable {
     let detail: String?
     var sinceCommandMs: Int?
     var durationMs: Int?
+    var commandID: UUID?
+    var clauseIndex: Int?
 }
 
 final class ActionAuditStore: @unchecked Sendable {
@@ -71,6 +73,21 @@ final class ActionAuditStore: @unchecked Sendable {
         timelineStart = nil
     }
 
+    /// Display strings, tool errors, URLs and plan summaries can all echo speech.
+    /// Serialize only known metadata, including when a tool returns malformed JSON.
+    private static func metadata(server: String, tool: String, arguments: String) -> String {
+        guard let object = try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any] else { return "{}" }
+        var fields: [String: Any] = [:]
+        if let text = object["text"] as? String { fields["textLength"] = text.count }
+        if tool == "plan", let steps = object["steps"] as? [Any] { fields["stepCount"] = steps.count }
+        if server == "superkeet" {
+            if tool == "open_app" { fields["name"] = object["name"] as? String }
+            if ["type_text", "press_shortcut"].contains(tool) { fields["app"] = object["app"] as? String }
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]) else { return "{}" }
+        return String(data: data, encoding: .utf8) ?? "{}"
+    }
+
     func record(
         serverName: String,
         toolName: String,
@@ -78,7 +95,10 @@ final class ActionAuditStore: @unchecked Sendable {
         argumentsJSON: String,
         outcome: String,
         detail: String? = nil,
-        durationMs: Int? = nil
+        durationMs: Int? = nil,
+        commandID: UUID? = nil,
+        clauseIndex: Int? = nil,
+        launchReason: String? = nil
     ) {
         let now = Date()
         lock.lock()
@@ -89,13 +109,20 @@ final class ActionAuditStore: @unchecked Sendable {
             serverName: serverName,
             toolName: toolName,
             risk: risk.rawValue,
-            arguments: ActionRedactor.redact(argumentsJSON),
+            arguments: Self.metadata(server: serverName, tool: toolName, arguments: argumentsJSON),
             outcome: outcome,
-            detail: detail.map { ActionResultText.truncate(ActionRedactor.redactText($0), limit: 500) },
+            detail: launchReason ?? Self.returnCount(detail),
             sinceCommandMs: sinceCommand,
-            durationMs: durationMs
+            durationMs: durationMs,
+            commandID: commandID,
+            clauseIndex: clauseIndex
         )
         append(entry)
+    }
+
+    private static func returnCount(_ detail: String?) -> String? {
+        guard let detail, detail.range(of: #"\AReturned (?:nothing|[0-9]+ characters)\.\z"#, options: .regularExpression) != nil else { return nil }
+        return detail
     }
 
     func entries() -> [ActionAuditEntry] {

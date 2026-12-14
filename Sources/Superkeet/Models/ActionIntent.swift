@@ -29,6 +29,21 @@ struct ActionIntent: Codable, Equatable, Sendable {
     var text: String?
     var scope: Scope?
 
+    var isFactualQuestion: Bool {
+        guard action == .other, scope == nil else { return false }
+        let lower = goal.lowercased()
+        return ["what time ", "what is ", "what are ", "who is ", "when is ", "how many ", "how much "]
+            .contains { lower.hasPrefix($0) }
+    }
+
+    /// These requests need observations or tools outside the native intent vocabulary.
+    var needsPlanner: Bool {
+        if isFactualQuestion || scope == .activeTab || [.click, .scroll, .readScreen].contains(action) { return true }
+        guard action == .other else { return false }
+        let verb = goal.lowercased().prefix(while: { $0.isLetter })
+        return ["inspect", "read", "summarize", "summarise", "describe", "play"].contains(verb)
+    }
+
     var routingTerms: Set<String> {
         Set(goal.lowercased().split { !$0.isLetter && !$0.isNumber }
             .filter { $0.count >= 3 }.map(String.init))

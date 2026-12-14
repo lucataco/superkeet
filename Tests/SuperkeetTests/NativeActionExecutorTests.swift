@@ -93,6 +93,8 @@ final class NativeActionExecutorTests: XCTestCase {
             frontmost.mutate { $0 = finder.processIdentifier }
             return current
         }
+        environment.focus = { _ in nil }
+        environment.windowIdentifiers = { _ in posted.value.isEmpty ? [] : [1] }
         environment.post = { chord in
             posted.mutate { $0.append(chord) }
             return true

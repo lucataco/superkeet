@@ -34,11 +34,9 @@ enum ActionErrorHandling {
         if let action = cause as? ActionExecutionError {
             switch action {
             case .timedOut:
+                guard !mutating else { return nil }
                 code = "timed_out"
-                message = mutating
-                    ? "The tool timed out. Its result is unknown: the change may or may not have happened. "
-                        + "Do not repeat it. Check the current state first if a tool can; otherwise tell the user."
-                    : "The tool timed out. Its result is unknown."
+                message = "The tool timed out. Its result is unknown."
             case .argumentsTooLarge:
                 code = "arguments_too_large"
                 message = action.localizedDescription

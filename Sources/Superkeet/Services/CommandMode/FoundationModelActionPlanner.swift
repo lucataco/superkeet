@@ -18,7 +18,26 @@ final class FoundationModelActionPlanner: ContextualActionPlanning {
     private static var warmSession: LanguageModelSession?
     /// Token costs the framework has already measured, by the exact list of tools. Each
     /// measurement is a round trip to the model service, and choosing tools made one per tool.
-    private static var measuredToolTokens: [[String]: Int] = [:]
+    private struct SchemaKey: Hashable {
+        let namespace: String
+        let description: String
+        let json: String
+
+        init(_ spec: ActionToolSpec) {
+            namespace = ActionToolSchema.namespace(for: spec)
+            description = ActionToolSchema.description(for: spec)
+            json = spec.inputSchemaJSON
+        }
+    }
+
+    private struct TokenKey: Hashable {
+        let name: String
+        let schema: SchemaKey
+    }
+
+    private static var definitions: [SchemaKey: MCPToolBridge.Definition] = [:]
+    private static var measuredToolTokens: [[TokenKey]: Int] = [:]
+    private static let missingEvidence = "I couldn’t verify that with the available tools."
     private static let minimumToolBudgetTokens = 400
     private static let maximumOverflowRetries = 2
     static let maximumContinuations = 1
@@ -135,7 +154,9 @@ final class FoundationModelActionPlanner: ContextualActionPlanning {
             }
         }
         let candidates = Self.toolBridges(from: tools, intent: intent, execute: recordingExecute)
+        try Task.checkCancellation()
         guard !candidates.isEmpty else {
+            if intent.isFactualQuestion { return Self.missingEvidence }
             throw intent.scope == .activeTab ? ActionExecutionError.activeChromeTabUnavailable : .noTools
         }
 
@@ -146,6 +167,7 @@ final class FoundationModelActionPlanner: ContextualActionPlanning {
 
         while true {
             let selected = await selectTools(from: candidates, budget: budget)
+            try Task.checkCancellation()
             guard !selected.isEmpty else { throw ActionExecutionError.noTools }
 
             plannerLog.info(
@@ -162,8 +184,9 @@ final class FoundationModelActionPlanner: ContextualActionPlanning {
                 var latest = ""
                 for try await snapshot in session.streamResponse(to: task, options: Self.generationOptions) {
                     latest = snapshot.content
-                    onEvent(.message(latest))
+                    if !intent.isFactualQuestion { onEvent(.message(latest)) }
                 }
+                if intent.isFactualQuestion, await !recorder.hasEvidence { return Self.missingEvidence }
                 return latest
             } catch let error as LanguageModelSession.GenerationError {
                 guard case .exceededContextWindowSize = error else { throw error }
@@ -185,7 +208,7 @@ final class FoundationModelActionPlanner: ContextualActionPlanning {
     }
 
     func prewarm() {
-        let bridges = NativeOpenAction.tools.compactMap { MCPToolBridge(spec: $0) { _, _ in "" } }
+        let bridges = Self.toolBridges(from: NativeOpenAction.tools, intent: .init(goal: "", action: .other)) { _, _ in "" }
         let session = LanguageModelSession(
             tools: bridges.map { $0 as any Tool }, instructions: Self.instructions(for: NativeOpenAction.tools)
         )
@@ -198,11 +221,55 @@ final class FoundationModelActionPlanner: ContextualActionPlanning {
         from tools: [ActionToolSpec], intent: ActionIntent,
         execute: @escaping @Sendable (ActionToolSpec, String) async throws -> String
     ) -> [MCPToolBridge] {
-        let available = ActionToolFilter.filtering(tools, intent: intent)
+        let available = focusedTools(ActionToolFilter.filtering(tools, intent: intent), intent: intent)
         let native = available.filter { $0.serverID == NativeOpenAction.serverID }
         let external = available.filter { $0.serverID != NativeOpenAction.serverID }
         let prioritized = native + ActionLimits.prioritizedTools(external, intent: intent)
-        return Array(prioritized.compactMap { MCPToolBridge(spec: $0, execute: execute) }.prefix(ActionLimits.maximumToolsPerAction))
+        var bridges: [MCPToolBridge] = []
+        var names = Set<String>()
+        for spec in prioritized {
+            if Task.isCancelled || bridges.count == ActionLimits.maximumToolsPerAction { break }
+            let key = SchemaKey(spec)
+            var name = spec.toolName
+            if names.contains(name) {
+                name = "\(spec.toolName.prefix(46))_\(ActionToolSchema.name(toolName: spec.id, path: []))"
+            }
+            guard !names.contains(name),
+                  let bridge = MCPToolBridge(spec: spec, name: name, definition: definitions[key], execute: execute) else { continue }
+            if definitions.count >= 128, definitions[key] == nil { definitions.removeAll(keepingCapacity: true) }
+            definitions[key] = bridge.definition
+            bridges.append(bridge)
+            names.insert(name)
+        }
+        return bridges
+    }
+
+    /// Narrow only recognized desktop inventories. Keep other adapters and broad
+    /// requests intact because those servers may use different tool names.
+    private static func focusedTools(_ tools: [ActionToolSpec], intent: ActionIntent) -> [ActionToolSpec] {
+        if intent.isFactualQuestion { return tools.filter { $0.risk == .readOnly } }
+        guard [.click, .scroll, .readScreen].contains(intent.action) else { return tools }
+        let desktop = Set(tools.filter { $0.toolName == "get_window_state" }.map(\.serverID))
+        var relevant: Set<String> = ["list_apps", "list_windows", "get_window_state", "get_accessibility_tree",
+                                     "bring_to_front", "verify_state", "scroll"]
+        if intent.action == .click { relevant.insert("click") }
+        return tools.filter { !desktop.contains($0.serverID) || relevant.contains($0.toolName) }
+    }
+
+    /// Most inventories fit in one measurement. On overflow, find the largest
+    /// ranked prefix in logarithmically many calls to the model service.
+    static func fittingPrefix(count: Int, budget: Int, measure: (Int) async -> Int?) async -> Int? {
+        guard count > 0 else { return 0 }
+        guard let all = await measure(count) else { return nil }
+        if all <= budget { return count }
+        var low = 1
+        var high = count
+        while high - low > 1 {
+            let middle = (low + high) / 2
+            guard let cost = await measure(middle) else { return nil }
+            if cost <= budget { low = middle } else { high = middle }
+        }
+        return low
     }
 
     private func toolBudgetTokens() -> Int {
@@ -213,15 +280,11 @@ final class FoundationModelActionPlanner: ContextualActionPlanning {
     private func selectTools(from candidates: [MCPToolBridge], budget: Int) async -> [MCPToolBridge] {
         if #available(macOS 26.4, *) {
             let model = SystemLanguageModel.default
-            var selected: [MCPToolBridge] = []
-            for candidate in candidates {
-                let projected = selected + [candidate]
-                guard let tokens = await Self.tokenCount(of: projected, model: model) else { continue }
-                if selected.isEmpty || tokens <= budget {
-                    selected = projected
-                }
+            let count = await Self.fittingPrefix(count: candidates.count, budget: budget) { count in
+                guard !Task.isCancelled else { return nil }
+                return await Self.tokenCount(of: Array(candidates.prefix(count)), model: model)
             }
-            if !selected.isEmpty { return selected }
+            if let count { return Array(candidates.prefix(count)) }
         }
 
         var selected: [MCPToolBridge] = []
@@ -238,14 +301,16 @@ final class FoundationModelActionPlanner: ContextualActionPlanning {
 
     @available(macOS 26.4, *)
     private static func tokenCount(of tools: [MCPToolBridge], model: SystemLanguageModel) async -> Int? {
-        let key = tools.map { "\($0.spec.id)|\($0.description)|\($0.spec.inputSchemaJSON)" }
+        let key = tools.map { TokenKey(name: $0.name, schema: SchemaKey($0.spec)) }
         if let known = measuredToolTokens[key] { return known }
         guard let tokens = try? await model.tokenCount(for: tools.map { $0 as any Tool }) else { return nil }
+        if measuredToolTokens.count >= 64 { measuredToolTokens.removeAll(keepingCapacity: true) }
         measuredToolTokens[key] = tokens
         return tokens
     }
 
     private actor ToolExecutionRecorder {
+        private(set) var hasEvidence = false
         private var executed = false
         private(set) var progress = ActionProgressSummary()
 
@@ -256,6 +321,7 @@ final class FoundationModelActionPlanner: ContextualActionPlanning {
         }
 
         func record(toolName: String, argumentsJSON: String, result: String) {
+            if !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { hasEvidence = true }
             progress.record(toolName: toolName, argumentsJSON: argumentsJSON, result: result)
         }
 

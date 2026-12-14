@@ -56,6 +56,53 @@ final class MCPConnectionLifecycleTests: XCTestCase {
         await manager.disconnectAll()
     }
 
+    func testWarmupRunsInParallelAndCommandJoinsInsteadOfRestartingHandshake() async throws {
+        let fixture = try ActionToolDiscoveryTests.Fixture()
+        defer { fixture.cleanup() }
+        fixture.store.setEnabled(true, for: fixture.disabled.id)
+        let gate = ActionTestGate<[MCPToolDescriptor]>()
+        var starts: [UUID] = []
+        let manager = MCPClientManager(configStore: fixture.store, connector: { server, _ in
+            starts.append(server.id)
+            return self.connection(server)
+        }, toolLoader: { server, _, _ in
+            if server.id == fixture.enabled.id { return try await gate.wait() }
+            return [self.tool("ready", server: server)]
+        })
+        let warmup = Task { await manager.connectEnabledServersIfNeeded() }
+        defer { gate.resolve(.failure(CancellationError())) }
+        try await waitFor { gate.entered && manager.state(for: fixture.disabled.id) == .connected }
+        let router = ActionToolRouter(discoveryTimeout: 0.05, manager: manager, configStore: fixture.store)
+        let partial = try await router.prepareTools()
+        XCTAssertEqual(partial.map(\.toolName), ["ready"])
+        XCTAssertEqual(starts.count, 2)
+        XCTAssertEqual(manager.state(for: fixture.enabled.id), .connecting)
+        gate.resolve(.success([tool("late", server: fixture.enabled)]))
+        await warmup.value
+        let ready = try await router.prepareTools()
+        XCTAssertEqual(Set(ready.map(\.toolName)), ["ready", "late"])
+        XCTAssertEqual(starts.count, 2)
+        await manager.disconnectAll()
+    }
+
+    func testFailedAutomaticDiscoveryBacksOffAndExplicitRetryStillWorks() async throws {
+        let fixture = try ActionToolDiscoveryTests.Fixture()
+        defer { fixture.cleanup() }
+        var attempts = 0
+        let manager = MCPClientManager(configStore: fixture.store, connector: { server, _ in
+            attempts += 1
+            if attempts == 1 { throw MCPConnectionError.timedOut }
+            return self.connection(server)
+        }, toolLoader: { server, _, _ in [self.tool("ready", server: server)] })
+        await manager.connectIfNeeded(fixture.enabled)
+        await manager.connectIfNeeded(fixture.enabled)
+        XCTAssertEqual(attempts, 1)
+        await manager.connect(fixture.enabled)
+        XCTAssertTrue(manager.isConnected(to: fixture.enabled))
+        XCTAssertEqual(attempts, 2)
+        await manager.disconnectAll()
+    }
+
     func testLateInventoryAndTerminationCannotOverwriteReplacement() async throws {
         for failOldLoad in [false, true] {
             let server = MCPServerConfiguration(name: "fixture", command: "unused")

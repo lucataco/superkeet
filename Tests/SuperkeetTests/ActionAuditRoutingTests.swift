@@ -75,7 +75,7 @@ final class ActionAuditRoutingTests: XCTestCase {
         XCTAssertEqual(audit.entries().map(\.outcome), ["denied", "succeeded"])
     }
 
-    func testRouterAuditKeepsTitlesAndQueriesButMasksSecrets() async throws {
+    func testRouterAuditExcludesTitlesQueriesAndSecrets() async throws {
         let settings = AppSettings.shared
         let policy = settings.actionApprovalPolicy
         let enabled = settings.actionAuditEnabled
@@ -91,8 +91,7 @@ final class ActionAuditRoutingTests: XCTestCase {
         let arguments = #"{"title":"DNS records","query":"catacolabs.com","api_key":"fixture-secret"}"#
         _ = try await router.execute(spec: spec, argumentsJSON: arguments)
         let entry = try XCTUnwrap(audit.entries().first)
-        XCTAssertTrue(entry.arguments.contains("catacolabs.com"))
-        XCTAssertTrue(entry.arguments.contains("DNS records"))
+        XCTAssertEqual(entry.arguments, "{}")
         XCTAssertFalse(entry.arguments.contains("fixture-secret"))
         XCTAssertEqual(entry.detail, "Returned 20 characters.")
     }

@@ -12,6 +12,13 @@ final class ClauseRecoveryTests: XCTestCase {
         )
     }
 
+    func testGetOutOfRequiresExactRunningAppNameAndNormalQuitApproval() throws {
+        let action = try XCTUnwrap(NativeClauseRouter.action(for: "get out of Notes", context: context()))
+        XCTAssertEqual(action, .pressShortcut(app: "Notes", shortcut: try XCTUnwrap(KeyboardShortcut(keys: ["cmd", "q"]))))
+        XCTAssertTrue(ActionApprovalPolicy.readOnlyAuto.requiresApproval(for: action.spec))
+        XCTAssertNil(NativeClauseRouter.action(for: "get out of Notes settings", context: context()))
+    }
+
     func testRequestAfterGarbledWordsStartsANewClause() {
         XCTAssertEqual(
             CommandClauses.split("can you open up the notes app for me and umce right there can you create a new note"),

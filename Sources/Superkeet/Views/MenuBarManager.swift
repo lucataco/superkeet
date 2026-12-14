@@ -123,10 +123,10 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
-        if settings.isActionSessionActive {
-            let stopItem = NSMenuItem(title: "Stop Action", action: #selector(stopAction), keyEquivalent: "")
+        if settings.isActionSessionActive || listeningSession.isActive || parakeetService.take?.kind == .command || AgentSessionController.shared.guidance.state != .idle {
+            let stopItem = NSMenuItem(title: "Stop All Actions", action: #selector(stopAction), keyEquivalent: "")
             stopItem.target = self
-            stopItem.image = NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: "Stop Action")
+            stopItem.image = NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: "Stop All Actions")
             menu.addItem(stopItem)
             menu.addItem(NSMenuItem.separator())
         }
@@ -163,6 +163,12 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
             commandItem.image = NSImage(systemSymbolName: sessionActive ? "ear.trianglebadge.exclamationmark" : "wand.and.stars", accessibilityDescription: commandTitle)
             MenuKeyEquivalent(keyCode: settings.commandHotkeyKeyCode, modifierFlags: settings.commandHotkeyModifierFlags)?.apply(to: commandItem)
             menu.addItem(commandItem)
+
+            let guide = NSMenuItem(title: "Show Me…", action: #selector(showMe), keyEquivalent: "")
+            guide.target = self
+            guide.image = NSImage(systemSymbolName: "scope", accessibilityDescription: "Locate a control")
+            guide.isEnabled = !settings.isActionSessionActive && parakeetService.take?.kind != .dictation
+            menu.addItem(guide)
 
             let autoApproveItem = NSMenuItem(title: "Auto-Approve Actions", action: #selector(toggleAutoApproveActions), keyEquivalent: "")
             autoApproveItem.target = self
@@ -259,6 +265,16 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
 
     @objc private func undoTextChanges() {
         parakeetService.undoLastTextChanges()
+    }
+
+    @MainActor
+    @objc func showMe() {
+        guard settings.actionsEnabled, !AgentSessionController.shared.isRunning,
+              parakeetService.take?.kind != .dictation else { return }
+        if listeningSession.isActive || parakeetService.take?.kind == .command {
+            listeningSession.stopAll()
+        }
+        AgentSessionController.shared.beginShowMeEntry()
     }
 
     @MainActor
@@ -643,7 +659,7 @@ final class MenuBarManager: NSObject, ObservableObject, NSMenuDelegate {
 
     @MainActor
     @objc private func stopAction() {
-        AgentSessionController.shared.cancel()
+        listeningSession.stopAll()
     }
 
     @MainActor

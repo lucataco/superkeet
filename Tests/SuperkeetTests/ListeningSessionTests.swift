@@ -150,6 +150,8 @@ final class ListeningSessionControllerTests: XCTestCase {
         var sounds: [CaptureSoundPlayer.Event] = []
         var recording = false
         var startPending = false
+        var runCancels = 0
+        var pendingCancels = 0
         var forgets = 0
     }
 
@@ -201,6 +203,8 @@ final class ListeningSessionControllerTests: XCTestCase {
             isRecording: { recorder.recording },
             isStartPending: { recorder.startPending },
             playSound: { recorder.sounds.append($0) },
+            cancelRun: { recorder.runCancels += 1 },
+            cancelPendingCommand: { recorder.pendingCancels += 1 },
             forgetContext: { recorder.forgets += 1 }
         )
         let streams = ListeningSessionController.Streams(
@@ -211,6 +215,21 @@ final class ListeningSessionControllerTests: XCTestCase {
         )
         let controller = ListeningSessionController(settings: .shared, hooks: hooks, streams: streams, fallbackEndpointTimeout: fallbackTimeout, tickStallTimeout: stallTimeout)
         return Fixture(controller: controller, recorder: recorder, listening: listening, ticks: ticks, daemonState: daemonState, outcome: outcome)
+    }
+
+    func testStopAllDiscardsSpeechAndCancelsRunsEvenOutsideListeningMode() async {
+        let fixture = makeFixture()
+        fixture.controller.begin()
+        fixture.hear("Open Notes")
+        await settle()
+        fixture.controller.stopAll()
+        XCTAssertFalse(fixture.controller.isActive)
+        XCTAssertEqual(fixture.recorder.cancels, 1)
+        XCTAssertEqual(fixture.recorder.stops, 0)
+        fixture.controller.stopAll()
+        XCTAssertEqual(fixture.recorder.pendingCancels, 2)
+        XCTAssertEqual(fixture.recorder.runCancels, 2)
+        XCTAssertEqual(fixture.recorder.forgets, 2)
     }
 
     private func waitForStops(_ count: Int, fixture: Fixture, within limit: Duration = .seconds(3)) async {

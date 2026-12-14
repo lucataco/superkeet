@@ -1018,13 +1018,17 @@ final class ParakeetService: ObservableObject, @unchecked Sendable {
         )
         switch delivery {
         case .command(let corrected):
+            guard AppSettings.shared.actionsEnabled, take?.phase != .cancelling else {
+                speculation.end(sessionID: event.sessionID)
+                return finishSession()
+            }
             lastRawTranscription = raw
             lastTranscription = corrected
             canUndoTextChanges = false
             // A command may type or move focus without the user touching a key.
             continuation.clear()
             let handoff = speculation.takeHandoff(sessionID: event.sessionID)
-            AgentSessionController.shared.handleCommand(corrected, handoff: handoff)
+            AgentSessionController.shared.handleCommand(corrected, handoff: handoff, recordingPID: activeAppAtRecordingStart?.processIdentifier)
             sessionStatus = "Working on it…"
             publishOutcome(.command)
             return finishSession()

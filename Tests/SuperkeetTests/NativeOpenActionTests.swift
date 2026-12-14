@@ -79,7 +79,7 @@ final class NativeOpenActionTests: XCTestCase {
     }
 
     func testOnlyCreatingShortcutsAreExemptFromDefaultApproval() throws {
-        for (keys, exempt) in [(["cmd", "n"], true), (["cmd", "t"], true), (["return"], true), (["cmd", "s"], false),
+        for (keys, exempt) in [(["cmd", "n"], true), (["cmd", "t"], true), (["return"], false), (["cmd", "s"], false),
                                (["cmd", "q"], false), (["cmd", "w"], false), (["cmd", "shift", "n"], false)] {
             let action = NativeOpenAction.pressShortcut(app: "Notes", shortcut: try XCTUnwrap(KeyboardShortcut(keys: keys)))
             XCTAssertEqual(action.isApprovalExempt, exempt, keys.joined(separator: "+"))

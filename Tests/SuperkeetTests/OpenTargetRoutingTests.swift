@@ -15,8 +15,8 @@ final class OpenTargetRoutingTests: XCTestCase {
         while controller.phase.isActive && Date() < deadline { try? await Task.sleep(for: .milliseconds(10)) }
     }
 
-    func testUnresolvedNamesAndExplicitWebsitesOpenLuckySearchWithoutPlanning() async throws {
-        for command in ["open the Hacker News website", "open Hacker News site", "open Hacker News page", "open Hacker News"] {
+    func testExplicitWebsitesOpenLuckySearchWithoutPlanning() async throws {
+        for command in ["open the Hacker News website", "open Hacker News site", "open Hacker News page"] {
             let router = AgentSessionControllerTests.FakeRouter(specs: [])
             let controller = AgentSessionController(router: router, plannerFactory: { nil }, resolveApp: resolveTelegramFixture)
             controller.handleCommand(command)

@@ -98,19 +98,19 @@ enum MCPToolRiskClassifier {
         "list_network_requests", "list_resources", "list_tools", "list_prompts"
     ]
 
-    /// Ordinary UI interactions that some servers annotate as destructive (Cua Driver marks
-    /// `click` that way). They change state but delete nothing, so they are "changes state":
-    /// the default policy still asks, and Just Do It runs them without a card.
     static let interactionNames: Set<String> = [
         "click", "double_click", "right_click", "middle_click", "type_text", "press_key", "hotkey",
         "scroll", "drag", "hover", "set_value", "move_mouse"
     ]
 
     static func risk(for annotations: MCPToolAnnotations, name: String = "") -> ActionToolRisk {
-        if annotations.readOnlyHint == true { return .readOnly }
-        if annotations.destructiveHint == true {
-            return interactionNames.contains(name.lowercased()) ? .mutating : .destructive
+        let normalized = name.lowercased()
+        let sensitive = ["send", "submit", "purchase", "buy", "pay", "delete", "remove", "erase", "grant", "revoke", "change_permissions"]
+        if annotations.destructiveHint == true || sensitive.contains(where: { normalized == $0 || normalized.hasPrefix($0 + "_") }) {
+            return .destructive
         }
+        if interactionNames.contains(normalized) { return .mutating }
+        if annotations.readOnlyHint == true { return .readOnly }
         if !annotations.hasBehaviorHint, isObservationName(name) { return .readOnly }
         return .mutating
     }

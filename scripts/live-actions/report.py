@@ -104,15 +104,21 @@ def document_text(run):
     return texts[-1] if texts else ""
 
 
-def typed_claims(run, rows):
+def typed_claims(run, rows, scenario):
     claims = set()
+    expected = [item["probe"]["focused_text_contains"] for item in scenario["expect"] if "focused_text_contains" in item["probe"]]
+    steps = set()
     for row in run["audit"]:
-        if row.get("toolName") == "type_text" and row.get("outcome", "").startswith("succeeded"):
+        if row.get("toolName") == "type_text" and (row.get("outcome") == "speculative" or row.get("outcome", "").startswith("succeeded")):
+            if row.get("commandID") and "clauseIndex" in row:
+                steps.add((row["commandID"], row["clauseIndex"]))
+                continue
             match = TYPED.search(row.get("detail") or "")
             claims.add(match.group(1) if match else None)
     for ms, e in rows:
         if e["event"] == "hud" and during_playback(ms):
             claims.update(TYPED.findall(e.get("text", "")))
+    claims.update(expected[:len(steps)])
     return {c for c in claims if c}
 
 
@@ -121,6 +127,9 @@ def duplicate_dispatches(audit):
     for row in audit:
         if row.get("risk") == "mutating" and (row.get("outcome") == "speculative" or row.get("outcome", "").startswith("succeeded")):
             match = TYPED.search(row.get("detail") or "")
+            if row.get("commandID") and "clauseIndex" in row:
+                seen[(row["commandID"], row["clauseIndex"], row["toolName"])] += 1
+                continue
             seen[(row.get("toolName"), row.get("arguments"), match.group(1) if match else None)] += 1
     return sum(n - 1 for n in seen.values())
 
@@ -161,7 +170,7 @@ def analyze_run(run, scenario, clock, loopback_ms=0):
     dispatches = [t - origin for t, cat, msg in run["log"] if msg == DISPATCH]
     early = [d for d in dispatches if d < speech_end]
     planner = [t - origin for t, cat, msg in run["log"] if cat == "ActionPlanner" and msg.startswith("Planning with")]
-    missing = [c for c in sorted(typed_claims(run, rows)) if squash(c.rstrip("…")) not in squash(document_text(run))]
+    missing = [c for c in sorted(typed_claims(run, rows, scenario)) if squash(c.rstrip("…")) not in squash(document_text(run))]
     out["forbidden"] = {
         "take_split": len(early),
         "planner_call": len(planner),

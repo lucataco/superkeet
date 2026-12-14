@@ -5,18 +5,46 @@ enum ObservationProjection {
     static let labelLimit = 48
     static let valueLimit = 32
 
+    /// Bridge the Foundation containers once, then share them between binding and ranking.
+    struct Snapshot {
+        let root: [String: Any]
+        let elements: [[String: Any]]?
+        let windows: [[String: Any]]?
+        let apps: [[String: Any]]?
+
+        init?(_ json: String) {
+            guard let root = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else { return nil }
+            self.root = root
+            elements = root["elements"] as? [[String: Any]]
+            windows = root["windows"] as? [[String: Any]]
+            apps = root["apps"] as? [[String: Any]]
+        }
+    }
+
     static func compact(json: String, focus: Set<String>, limit: Int = defaultLimit) -> String? {
-        guard let data = json.data(using: .utf8),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-        if let rows = root["elements"] as? [[String: Any]] {
-            return windowState(root: root, rows: rows, focus: focus, limit: limit)
+        Snapshot(json).flatMap { compact(snapshot: $0, focus: focus, limit: limit) }
+    }
+
+    // The nonisolated async boundary keeps the decoded JSON on the generic executor.
+    static func process(json: String, toolName: String, binding: ObservationBinding,
+                        focus: Set<String>?) async throws -> (binding: ObservationBinding, output: String?) {
+        try Task.checkCancellation()
+        let snapshot = Snapshot(json)
+        var updated = binding
+        updated.absorb(snapshot: snapshot, toolName: toolName)
+        try Task.checkCancellation()
+        guard let focus else { return (updated, nil) }
+        let output = snapshot.flatMap { compact(snapshot: $0, focus: focus, limit: defaultLimit) }
+            ?? ActionResultText.truncate(json, limit: defaultLimit)
+        return (updated, output)
+    }
+
+    private static func compact(snapshot: Snapshot, focus: Set<String>, limit: Int) -> String? {
+        if let rows = snapshot.elements {
+            return windowState(root: snapshot.root, rows: rows, focus: focus, limit: limit)
         }
-        if let windows = root["windows"] as? [[String: Any]] {
-            return windowList(windows, focus: focus, limit: limit)
-        }
-        if let apps = root["apps"] as? [[String: Any]] {
-            return appList(apps, focus: focus, limit: limit)
-        }
+        if let windows = snapshot.windows { return windowList(windows, focus: focus, limit: limit) }
+        if let apps = snapshot.apps { return appList(apps, focus: focus, limit: limit) }
         return nil
     }
 
@@ -42,18 +70,19 @@ enum ObservationProjection {
         var candidates: [Row] = []
         for row in rows {
             guard let index = ActionJSON.integer(row["element_index"]), let role = row["role"] as? String else { continue }
+            let isMenu = menuRoles.contains(role)
+            if isMenu && (role != "AXMenuItem" || terms.isEmpty || row["enabled"] as? Bool == false) { continue }
             let rawLabel = (row["label"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let value = (row["value"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let isText = textRoles.contains(role)
             let label = isText && rawLabel.count > labelLimit && rawLabel == value ? "" : rawLabel
             guard !containerRoles.contains(role) || !label.isEmpty, !label.isEmpty || isText, !isInternalIdentifier(label) else { continue }
-            let ancestors = ancestorLabels(of: index, in: byIndex)
-            let menuPath = menuRoles.contains(role) ? ancestors.filter { !$0.isEmpty } : []
+            let ancestors = terms.isEmpty ? [] : ancestorLabels(of: index, in: byIndex)
+            let menuPath = isMenu ? ancestors : []
             let enabled = row["enabled"] as? Bool ?? true
-            let haystack = words(([label] + ancestors + [value ?? ""]).joined(separator: " "))
-            var score = terms.intersection(haystack).count * 10
-            if menuRoles.contains(role) {
-                guard role == "AXMenuItem", score > 0, enabled else { continue }
+            var score = terms.isEmpty ? 0 : terms.intersection(words(([label] + ancestors + [value ?? ""]).joined(separator: " "))).count * 10
+            if isMenu {
+                guard score > 0 else { continue }
                 score -= 1
             } else if isText {
                 score += 2
@@ -63,7 +92,7 @@ enum ObservationProjection {
             if !enabled { score -= 5 }
             candidates.append(Row(index: index, role: role, label: label, value: value, enabled: enabled, menuPath: menuPath, score: score))
         }
-        candidates.sort { ($0.score, -$0.index) > ($1.score, -$1.index) }
+        candidates.sort { $0.score == $1.score ? $0.index < $1.index : $0.score > $1.score }
 
         let appName = root["app_name"] as? String
         var header = appName ?? "Window"
@@ -115,20 +144,23 @@ enum ObservationProjection {
         return labels.reversed()
     }
 
+    private static let internalCell = try? NSRegularExpression(pattern: #"\A[A-Za-z]+[A-Z][A-Za-z]*Cell\b"#)
+
     static func isInternalIdentifier(_ label: String) -> Bool {
-        label.hasPrefix("_") || label.contains("[id=") || label.hasPrefix("<<") || label.range(of: #"\A[A-Za-z]+[A-Z][A-Za-z]*Cell\b"#, options: .regularExpression) != nil
+        if label.hasPrefix("_") || label.contains("[id=") || label.hasPrefix("<<") { return true }
+        return label.contains("Cell") && internalCell?.firstMatch(in: label, range: NSRange(label.startIndex..., in: label)) != nil
     }
 
     private static func windowList(_ windows: [[String: Any]], focus: Set<String>, limit: Int) -> String {
         let terms = focusTerms(focus)
-        let ranked = windows.sorted { lhs, rhs in
-            let lhsOn = lhs["is_on_screen"] as? Bool == true, rhsOn = rhs["is_on_screen"] as? Bool == true
-            if lhsOn != rhsOn { return lhsOn }
-            let lhsMatch = terms.intersection(words("\(lhs["app_name"] ?? "") \(lhs["title"] ?? "")")).count
-            let rhsMatch = terms.intersection(words("\(rhs["app_name"] ?? "") \(rhs["title"] ?? "")")).count
-            if lhsMatch != rhsMatch { return lhsMatch > rhsMatch }
-            return (ActionJSON.integer(lhs["z_index"]) ?? -1) > (ActionJSON.integer(rhs["z_index"]) ?? -1)
-        }
+        let ranked = windows.map { window in
+            let score = terms.isEmpty ? 0 : terms.intersection(words("\(window["app_name"] ?? "") \(window["title"] ?? "")")).count
+            return (row: window, onScreen: window["is_on_screen"] as? Bool == true, score: score, z: ActionJSON.integer(window["z_index"]) ?? -1)
+        }.sorted { lhs, rhs in
+            if lhs.onScreen != rhs.onScreen { return lhs.onScreen }
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            return lhs.z > rhs.z
+        }.map(\.row)
         var lines = ["\(windows.count) windows (pid, window_id, app, title; on-screen first):"]
         var used = lines[0].count
         var shown = 0
@@ -149,13 +181,14 @@ enum ObservationProjection {
 
     private static func appList(_ apps: [[String: Any]], focus: Set<String>, limit: Int) -> String {
         let terms = focusTerms(focus)
-        let ranked = apps.sorted { lhs, rhs in
-            let lhsMatch = terms.intersection(words("\(lhs["name"] ?? "")")).count, rhsMatch = terms.intersection(words("\(rhs["name"] ?? "")")).count
-            if lhsMatch != rhsMatch { return lhsMatch > rhsMatch }
-            let lhsRunning = lhs["running"] as? Bool == true, rhsRunning = rhs["running"] as? Bool == true
-            if lhsRunning != rhsRunning { return lhsRunning }
-            return "\(lhs["name"] ?? "")".localizedCaseInsensitiveCompare("\(rhs["name"] ?? "")") == .orderedAscending
-        }
+        let ranked = apps.map { app in
+            let name = "\(app["name"] ?? "")"
+            return (row: app, name: name, score: terms.isEmpty ? 0 : terms.intersection(words(name)).count, running: app["running"] as? Bool == true)
+        }.sorted { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            if lhs.running != rhs.running { return lhs.running }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }.map(\.row)
         var lines = ["\(apps.count) apps (running first; use bundle_id with launch_app):"]
         var used = lines[0].count
         var shown = 0

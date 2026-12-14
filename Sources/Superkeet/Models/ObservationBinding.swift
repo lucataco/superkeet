@@ -16,6 +16,7 @@ struct ObservationBinding: Equatable, Sendable {
     var snapshotID: String?
     var session: String?
     var sessionLabel: String?
+    var elementLabels: [Int: String] = [:]
     var elementTokens: [Int: String] = [:]
     var windowsByPID: [Int: Int] = [:]
     var observedWindowsByPID: [Int: Set<Int>] = [:]
@@ -23,14 +24,30 @@ struct ObservationBinding: Equatable, Sendable {
     var activePID: Int?
 
     mutating func absorb(resultJSON: String, toolName: String) {
-        guard let data = resultJSON.data(using: .utf8),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        absorb(snapshot: ObservationProjection.Snapshot(resultJSON), toolName: toolName)
+    }
+
+    mutating func absorb(snapshot: ObservationProjection.Snapshot?, toolName: String) {
+        if toolName == "list_windows" || toolName == "get_window_state" {
+            pid = nil
+            windowID = nil
+            snapshotID = nil
+            elementTokens.removeAll()
+            elementLabels.removeAll()
+            if toolName == "list_windows" {
+                windowsByPID.removeAll()
+                observedWindowsByPID.removeAll()
+                frontmost = nil
+            }
+        }
+        guard let snapshot else { return }
+        let root = snapshot.root
         if let label = root["session"] as? String, !label.isEmpty { session = label }
         if toolName == "get_window_state", root["window_id"] != nil {
-            absorbWindowState(root, elements: root["elements"] as? [[String: Any]] ?? [])
-        } else if toolName == "list_windows", let windows = root["windows"] as? [[String: Any]] {
+            absorbWindowState(root, elements: snapshot.elements ?? [])
+        } else if toolName == "list_windows", let windows = snapshot.windows {
             absorbWindows(windows)
-        } else if toolName == "list_apps", let apps = root["apps"] as? [[String: Any]] {
+        } else if toolName == "list_apps", let apps = snapshot.apps {
             if let active = apps.first(where: { $0["active"] as? Bool == true }), let pid = ActionJSON.integer(active["pid"]) {
                 activePID = pid
             }
@@ -49,9 +66,17 @@ struct ObservationBinding: Equatable, Sendable {
             guard let index = ActionJSON.integer(element["element_index"]),
                   let token = element["element_token"] as? String, !token.isEmpty else { continue }
             tokens[index] = token
+            if let label = element["label"] as? String, !label.isEmpty { elementLabels[index] = String(label.prefix(120)) }
         }
         elementTokens = tokens
         if let pid, let windowID { windowsByPID[pid] = windowID }
+    }
+
+    func label(for argumentsJSON: String) -> String? {
+        guard let args = try? JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8)) as? [String: Any],
+              let index = ActionJSON.integer(args["element_index"]),
+              let token = args["element_token"] as? String, elementTokens[index] == token else { return nil }
+        return elementLabels[index]
     }
 
     private mutating func absorbWindows(_ windows: [[String: Any]]) {
@@ -133,17 +158,13 @@ struct ObservationBinding: Equatable, Sendable {
             if let candidate, candidate > 0 { arguments["window_id"] = candidate } else { arguments.removeValue(forKey: "window_id") }
         }
 
-        if let elementIndex {
-            if accepts.contains("element_token") {
-                if let token = elementTokens[elementIndex] { arguments["element_token"] = token } else { arguments.removeValue(forKey: "element_token") }
-            }
-            if accepts.contains("snapshot_id") {
-                if let snapshotID { arguments["snapshot_id"] = snapshotID } else { arguments.removeValue(forKey: "snapshot_id") }
-            }
-        } else {
-            // A token or snapshot the model produced on its own is never one of ours.
-            if let token = arguments["element_token"] as? String, !elementTokens.values.contains(token) { arguments.removeValue(forKey: "element_token") }
-            if let snapshot = arguments["snapshot_id"] as? String, snapshot != snapshotID { arguments.removeValue(forKey: "snapshot_id") }
+        arguments.removeValue(forKey: "element_token")
+        arguments.removeValue(forKey: "snapshot_id")
+        if let elementIndex, let token = elementTokens[elementIndex], let pid, let windowID,
+           resolvedPID == pid, ActionJSON.integer(arguments["window_id"]) == windowID,
+           currentPID == nil || currentPID == pid {
+            if accepts.contains("element_token") { arguments["element_token"] = token }
+            if accepts.contains("snapshot_id") { arguments["snapshot_id"] = snapshotID }
         }
 
         guard NSDictionary(dictionary: arguments) != NSDictionary(dictionary: original),
@@ -161,6 +182,16 @@ enum ObservationHandles {
     ]
 
     static let modelNeverSets: Set<String> = ["delivery_mode", "from_zoom", "debug_image_out", "capture_mode", "max_dimension", "screenshot_out_file"]
+
+    static func validateTarget(_ argumentsJSON: String, schemaJSON: String) throws {
+        guard let arguments = try? JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8)) as? [String: Any],
+              arguments["element_index"] != nil,
+              let schema = try? JSONSerialization.jsonObject(with: Data(schemaJSON.utf8)) as? [String: Any],
+              let properties = schema["properties"] as? [String: Any] else { return }
+        for key in ["element_token", "snapshot_id"] where properties[key] != nil && arguments[key] == nil {
+            throw ActionExecutionError.unsafeTarget("That control is no longer verified. Inspect the window again before continuing.")
+        }
+    }
 
     static func managesHandles(in schemaJSON: String) -> Bool {
         guard let data = schemaJSON.data(using: .utf8),

@@ -23,7 +23,7 @@ final class ActionApprovalGrantTests: XCTestCase {
         let server = UUID()
         let click = spec("click", server: server)
         let grant = ActionApprovalGrant.similar(to: click, argumentsJSON: #"{"pid":42,"element_token":"a"}"#)
-        XCTAssertTrue(grant.covers(click, argumentsJSON: #"{"pid":42,"element_token":"b"}"#))
+        XCTAssertFalse(grant.covers(click, argumentsJSON: #"{"pid":42,"element_token":"b"}"#))
         XCTAssertFalse(grant.covers(click, argumentsJSON: #"{"pid":43,"element_token":"b"}"#))
         XCTAssertFalse(grant.covers(spec("type_text", server: server), argumentsJSON: #"{"pid":42}"#))
         XCTAssertFalse(grant.covers(spec("click", server: UUID()), argumentsJSON: #"{"pid":42}"#), "Same name on another server is another tool.")
@@ -32,7 +32,7 @@ final class ActionApprovalGrantTests: XCTestCase {
         let killGrant = ActionApprovalGrant.similar(to: kill, argumentsJSON: #"{"pid":42}"#)
         XCTAssertFalse(killGrant.covers(kill, argumentsJSON: #"{"pid":42}"#), "A destructive tool always asks.")
         XCTAssertFalse(ActionApprovalGrant.supportsSimilar(kill, argumentsJSON: #"{"pid":42}"#))
-        XCTAssertTrue(ActionApprovalGrant.supportsSimilar(click, argumentsJSON: #"{"pid":42}"#))
+        XCTAssertFalse(ActionApprovalGrant.supportsSimilar(click, argumentsJSON: #"{"pid":42}"#))
         XCTAssertFalse(ActionApprovalGrant.supportsSimilar(click, argumentsJSON: #"{"x":1}"#))
         XCTAssertFalse(ActionApprovalGrant.supportsSimilar(spec("list_windows", risk: .readOnly), argumentsJSON: #"{"pid":42}"#))
     }

@@ -87,6 +87,8 @@ final class AppSettings: ObservableObject, @unchecked Sendable {
     @AppStorage("actionTimeoutSeconds") var actionTimeoutSeconds: Int = 120
     @AppStorage("actionRunDeadlineSeconds") var actionRunDeadlineSeconds: Int = 180
     @AppStorage("actionAuditEnabled") var actionAuditEnabled: Bool = true
+    @AppStorage("earlyNavigationEnabled") var earlyNavigationEnabled: Bool = true
+    @AppStorage("earlyEditsEnabled") var earlyEditsEnabled: Bool = true
     @AppStorage("instantAppLaunchEnabled") var instantAppLaunchEnabled: Bool = true
     @AppStorage("actionListeningSessionEnabled") var actionListeningSessionEnabled: Bool = true
     /// Show Actions Mode as a one-line pill under the notch; off keeps the full card.

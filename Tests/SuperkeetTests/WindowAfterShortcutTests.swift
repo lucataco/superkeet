@@ -69,8 +69,10 @@ final class WindowAfterShortcutTests: XCTestCase {
         environment.runningApplication = { _ in app }
         environment.frontmostProcessIdentifier = { app.processIdentifier }
         environment.post = { _ in windows.press(); return true }
+        environment.focus = { _ in nil }
         environment.windowIdentifiers = { _ in windows.probe() }
         environment.windowTimeout = windowTimeout
+        environment.observeEditor = { _, _ in }
         environment.windowPollInterval = .milliseconds(1)
         return SystemShortcutPresser(environment: environment)
     }
@@ -81,6 +83,7 @@ final class WindowAfterShortcutTests: XCTestCase {
         environment.accessibilityTrusted = { true }
         environment.runningApplication = { _ in app }
         environment.frontmostProcessIdentifier = { app.processIdentifier }
+        environment.focus = { _ in .fixture(windows.typed.map(\.text).joined().utf16.count) }
         environment.postText = { windows.type($0); return true }
         environment.chunkDelay = .zero
         return SystemTextTyper(environment: environment)
@@ -102,6 +105,48 @@ final class WindowAfterShortcutTests: XCTestCase {
         func execute(spec: ActionToolSpec, argumentsJSON: String) async throws -> String {
             try await executor.execute(NativeOpenAction.decode(toolName: spec.toolName, argumentsJSON: argumentsJSON))
         }
+    }
+
+    func testEventDuringShortcutIsBufferedAndRequiresVerifiedTransition() async throws {
+        let app = NSRunningApplication.current
+        var environment = SystemShortcutPresser.Environment()
+        environment.accessibilityTrusted = { true }
+        environment.runningApplication = { _ in app }
+        environment.frontmostProcessIdentifier = { app.processIdentifier }
+        var changes: WindowReadiness?
+        environment.observeEditor = { events, pid in
+            XCTAssertEqual(pid, app.processIdentifier)
+            changes = events
+        }
+        var probes = 0
+        environment.windowIdentifiers = { _ in
+            probes += 1
+            return probes < 3 ? [1] : [1, 2]
+        }
+        environment.focus = { _ in nil }
+        environment.post = { _ in
+            XCTAssertNotNil(changes)
+            changes?.signal()
+            return true
+        }
+        environment.windowPollInterval = .seconds(10)
+        environment.windowTimeout = .seconds(5)
+        let presser = SystemShortcutPresser(environment: environment)
+        let shortcut = try XCTUnwrap(KeyboardShortcut(keys: ["cmd", "n"]))
+        let pid = try await AsyncTimeout.run(seconds: 1, timeoutError: ActionExecutionError.timedOut) { @MainActor [textEdit] in
+            try await presser.press(shortcut, inApplicationAt: textEdit)
+        }
+        XCTAssertEqual(pid, app.processIdentifier)
+        XCTAssertEqual(probes, 3)
+    }
+
+    func testReadinessCancellationDoesNotWaitForTheFallbackTimer() async throws {
+        let changes = WindowReadiness()
+        defer { changes.close() }
+        let task = Task { try await changes.wait(using: NativeLaunchWaiter(timeout: .seconds(30), pollInterval: .seconds(30))) { false } }
+        await Task.yield()
+        task.cancel()
+        do { _ = try await task.value; XCTFail("Cancelled wait returned normally") } catch is CancellationError { }
     }
 
     func testFinalCommandTypesOnlyOnceTheNewDocumentWindowExists() async throws {
@@ -126,18 +171,16 @@ final class WindowAfterShortcutTests: XCTestCase {
         )
     }
 
-    func testPressGivesUpWhenNoWindowAppearsAndStillSucceeds() async throws {
+    func testMissingWindowStopsDependentEdits() async throws {
         let windows = FakeAppWindows.nothingEverAppears()
-        let timeout = Duration.milliseconds(80)
-        let executor = executor(windows, windowTimeout: timeout)
-        let clock = ContinuousClock()
-        let started = clock.now
-        let output = try await executor.execute(.pressShortcut(app: "TextEdit", shortcut: XCTUnwrap(KeyboardShortcut(keys: ["cmd", "n"]))))
-        XCTAssertGreaterThanOrEqual(started.duration(to: clock.now), timeout, "⌘N waits the whole bounded time for a window before it moves on.")
-        XCTAssertTrue(output.hasPrefix("Pressed ⌘N in TextEdit"), "A missing window is not a failure, the shortcut was still delivered.")
-
-        _ = try await executor.execute(.typeText(app: "TextEdit", text: "hello"))
-        XCTAssertEqual(windows.typed.map(\.text).joined(), "hello", "The next step still runs after the wait gives up.")
+        let executor = executor(windows, windowTimeout: .milliseconds(80))
+        do {
+            _ = try await executor.execute(.pressShortcut(app: "TextEdit", shortcut: XCTUnwrap(KeyboardShortcut(keys: ["cmd", "n"]))))
+            XCTFail("An unverified shortcut must stop the command")
+        } catch let ActionExecutionError.unsafeTarget(message) {
+            XCTAssertTrue(message.contains("verify"))
+        }
+        XCTAssertTrue(windows.typed.isEmpty)
     }
 
     func testShortcutsThatMakeNoWindowDoNotWait() async throws {

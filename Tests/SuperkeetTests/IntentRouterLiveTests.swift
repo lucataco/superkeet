@@ -140,7 +140,7 @@ final class IntentRouterLiveTests: XCTestCase {
         for command in fixture.commands {
             var route = regex.route(command.text, currentApp: command.currentApp)
             var fromRouter = false
-            if route.tool == .planner {
+            if route.tool == .planner, !HeuristicIntentExtractor.intent(for: command.text).needsPlanner {
                 asked += 1
                 let started = clock.now
                 let intent = await router.route(command.text, currentApp: command.currentApp)

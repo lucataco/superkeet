@@ -13,7 +13,7 @@ struct InstantAppLaunchSettingsView: View {
         Section {
             Toggle(isOn: $settings.instantAppLaunchEnabled) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Launch apps instantly while speaking")
+                    Text("Start actions while speaking")
                     Text("“Open Notes and…” opens Notes as soon as the name is heard, without waiting for you to finish or approving it first. Only installed apps can be opened or switched to.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -21,11 +21,15 @@ struct InstantAppLaunchSettingsView: View {
             }
             .disabled(!settings.actionsEnabled || settings.isActionSessionActive)
 
+            if settings.instantAppLaunchEnabled {
+                Toggle("Open websites and search while speaking", isOn: $settings.earlyNavigationEnabled)
+                Toggle("Create documents and type while speaking", isOn: $settings.earlyEditsEnabled)
+            }
             statusRow
         } header: {
-            Text("Instant App Launch")
+            Text("Early actions")
         } footer: {
-            Text("Spots app names in the interim text of the Parakeet engine (protocol 2), or of Apple's on-device recogniser on older engines. The final transcript always comes from Parakeet, and the command reuses the launch instead of opening the app twice. Early launches are recorded in the action log.")
+            Text("App launches use partial speech. Choose whether navigation and edits can start early too. These actions can take effect before you finish speaking. Stop All cannot undo them.")
         }
         .task(id: settings.actionsEnabled) { await refreshAvailability() }
         .task(id: ParakeetService.shared.daemonProtocolVersion) { await refreshAvailability() }

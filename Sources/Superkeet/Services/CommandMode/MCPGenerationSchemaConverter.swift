@@ -65,24 +65,36 @@ struct MCPToolBridge: Tool, CustomStringConvertible {
     typealias Arguments = GeneratedContent
     typealias Output = String
 
-    let spec: ActionToolSpec
-    let execute: @Sendable (ActionToolSpec, String) async throws -> String
-    let parameters: GenerationSchema
-    let description: String
-    let estimatedTokenCost: Int
+    struct Definition {
+        let parameters: GenerationSchema
+        let description: String
+        let estimatedTokenCost: Int
 
-    init?(spec: ActionToolSpec, execute: @escaping @Sendable (ActionToolSpec, String) async throws -> String) {
-        guard let schema = MCPGenerationSchemaConverter.schema(fromJSON: spec.inputSchemaJSON, toolName: ActionToolSchema.namespace(for: spec)) else {
-            return nil
+        init?(spec: ActionToolSpec) {
+            guard let schema = MCPGenerationSchemaConverter.schema(fromJSON: spec.inputSchemaJSON,
+                                                                    toolName: ActionToolSchema.namespace(for: spec)) else { return nil }
+            parameters = schema
+            description = ActionToolSchema.description(for: spec)
+            estimatedTokenCost = ActionLimits.estimatedTokenCost(of: spec)
         }
-        self.spec = spec
-        self.execute = execute
-        self.parameters = schema
-        self.description = ActionToolSchema.description(for: spec)
-        self.estimatedTokenCost = ActionLimits.estimatedTokenCost(of: spec)
     }
 
-    var name: String { spec.toolName }
+    let spec: ActionToolSpec
+    let execute: @Sendable (ActionToolSpec, String) async throws -> String
+    let name: String
+    let definition: Definition
+    var parameters: GenerationSchema { definition.parameters }
+    var description: String { definition.description }
+    var estimatedTokenCost: Int { definition.estimatedTokenCost }
+
+    init?(spec: ActionToolSpec, name: String? = nil, definition: Definition? = nil,
+          execute: @escaping @Sendable (ActionToolSpec, String) async throws -> String) {
+        guard let resolved = definition ?? Definition(spec: spec) else { return nil }
+        self.spec = spec
+        self.name = name ?? spec.toolName
+        self.definition = resolved
+        self.execute = execute
+    }
 
     func call(arguments: GeneratedContent) async throws -> String {
         try await execute(spec, arguments.jsonString)

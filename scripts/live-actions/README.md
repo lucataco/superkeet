@@ -52,8 +52,8 @@ Only `com.apple.TextEdit` may be a target. TextEdit documents are never saved by
 
 - `take_split` counts dispatches of the utterance that happen before the last spoken word ends. The log line is "Pause detected; dispatching the utterance".
 - `planner_call` counts log lines in the `ActionPlanner` category that start with "Planning with".
-- `duplicate_dispatch` counts mutating audit rows that repeat the same tool and arguments, which covers an early action repeated on the final path.
-- `success_without_effect` counts texts that the audit log or the HUD says were typed but that the TextEdit documents do not contain when the run ends. TextEdit's curly quotes do not count as a difference.
+- `duplicate_dispatch` counts successful changes that repeat a command ID, clause index and tool. Historical rows use the tool and arguments.
+- `success_without_effect` checks successful typing steps against the scenario’s expected text in order, then checks the final TextEdit documents. It also checks text shown on the HUD and in historical logs. TextEdit's curly quotes do not count as a difference.
 
 ## What the rig changes on the machine
 

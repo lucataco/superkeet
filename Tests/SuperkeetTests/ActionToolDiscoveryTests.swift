@@ -4,12 +4,15 @@ import XCTest
 @MainActor
 final class ActionToolDiscoveryTests: XCTestCase {
     final class Manager: ActionMCPManaging {
+        var generation = UUID()
+        func connectionGeneration(for id: UUID) -> UUID? { generation }
         var states: [UUID: MCPClientManager.ConnectionState] = [:]
         var inventory: [MCPToolDescriptor] = []
         var connected: [UUID] = []
         var onConnect: ((MCPServerConfiguration) -> Void)?
         func state(for id: UUID) -> MCPClientManager.ConnectionState { states[id] ?? .disconnected }
-        func connect(_ server: MCPServerConfiguration) async {
+        func isConnected(to server: MCPServerConfiguration) -> Bool { state(for: server.id).isConnected }
+        func connectIfNeeded(_ server: MCPServerConfiguration) async {
             connected.append(server.id)
             states[server.id] = .connected
             onConnect?(server)
@@ -48,6 +51,60 @@ final class ActionToolDiscoveryTests: XCTestCase {
             AppSettings.shared.actionsEnabled = previousEnabled
             try? FileManager.default.removeItem(at: directory)
         }
+    }
+
+    func testReadyDesktopSkipsUnrelatedServersButActiveTabWaitsForChromeOnly() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        let chrome = MCPServerConfiguration(name: "chrome-devtools", command: "fixture")
+        let other = MCPServerConfiguration(name: "other", command: "fixture")
+        try fixture.store.save([fixture.enabled, chrome, other])
+        fixture.manager.states[fixture.enabled.id] = .connected
+        fixture.manager.inventory = [(fixture.enabled, "get_window_state"), (fixture.enabled, "click"),
+                                     (chrome, "list_pages"), (chrome, "take_snapshot")].map { server, tool in
+            MCPToolDescriptor(serverID: server.id, serverName: server.name, name: tool, title: nil,
+                              description: nil, risk: .readOnly, inputSchemaJSON: "{}")
+        }
+        let desktop = try await fixture.router.prepareTools(for: HeuristicIntentExtractor.intent(for: "click Save"))
+        XCTAssertEqual(desktop.map(\.toolName), ["get_window_state", "click"])
+        XCTAssertTrue(fixture.manager.connected.isEmpty)
+        let intent = HeuristicIntentExtractor.intent(for: "read the current Chrome tab")
+        let browser = try await fixture.router.prepareTools(for: intent)
+        XCTAssertEqual(browser.map(\.toolName), ["list_pages", "take_snapshot"])
+        XCTAssertEqual(fixture.manager.connected, [chrome.id])
+        fixture.store.setEnabled(false, for: chrome.id)
+        do {
+            _ = try await fixture.router.prepareTools(for: intent)
+            XCTFail("A desktop server cannot substitute for the requested active browser tab")
+        } catch ActionExecutionError.activeChromeTabUnavailable { }
+    }
+
+    func testReconfiguredServerCannotPublishPreviousInventory() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        fixture.manager.onConnect = { server in
+            var changed = server
+            changed.command = "different"
+            fixture.store.update(changed)
+        }
+        defer { fixture.manager.onConnect = nil }
+        do {
+            _ = try await fixture.router.prepareTools()
+            XCTFail("Stale configuration")
+        } catch ActionExecutionError.noTools { }
+    }
+
+    func testReconnectInvalidatesPreviouslyDiscoveredTargets() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        let router = fixture.router
+        let tools = try await router.prepareTools()
+        let tool = try XCTUnwrap(tools.first)
+        fixture.manager.generation = UUID()
+        do {
+            _ = try await router.execute(spec: tool, argumentsJSON: "{}")
+            XCTFail("A stale tool must never dispatch")
+        } catch ActionExecutionError.unsafeTarget { }
     }
 
     func testTestConnectedDisabledServerNeverLeaksIntoPlan() async throws {
