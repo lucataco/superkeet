@@ -151,7 +151,9 @@ final class ActionSessionLifecycleTests: XCTestCase {
         let oldResult = ActionTestGate<String>()
         router.firstExecution = oldResult
         let planner = Planner()
-        let controller = AgentSessionController(router: router, plannerFactory: { planner })
+        let controller = AgentSessionController(router: router, plannerFactory: { planner }, resolveApp: { name in
+            name.lowercased() == "discord" ? URL(fileURLWithPath: "/fixture/Applications/Discord.app") : nil
+        })
         defer { controller.cancel(); oldResult.resolve(.success("cleanup")); planner.completion.resolve(.success("cleanup")) }
         controller.handleCommand("open Discord")
         try await waitFor { oldResult.entered }
