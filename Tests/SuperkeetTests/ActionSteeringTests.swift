@@ -3,7 +3,7 @@ import XCTest
 
 @MainActor
 final class ActionSteeringTests: XCTestCase {
-    private actor Window: ShowMeObserving, ShowMePressing {
+    private actor Window: ShowMeObserving, WindowActing {
         var controls: [ShowMeControl]
         private(set) var pressed: [Int] = []
 
@@ -19,7 +19,7 @@ final class ActionSteeringTests: XCTestCase {
         func refresh(_ selected: [ShowMeControl]) -> [ShowMeControl] {
             selected.compactMap { item in controls.first { $0.id == item.id } }
         }
-        func press(_ control: ShowMeControl, revision: UInt64) throws {
+        func perform(_ action: WindowAction, on control: ShowMeControl, revision: UInt64) throws {
             try Task.checkCancellation()
             guard controls.contains(control) else { throw ShowMeError.changed }
             pressed.append(control.id)

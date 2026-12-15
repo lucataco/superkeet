@@ -3,6 +3,26 @@ import SwiftUI
 struct ShowMeView: View {
     @ObservedObject var guide: ShowMeController
     var reply: ((String, UUID) -> Void)?
+    private enum Mode: String, CaseIterable {
+        case locate = "Find", action = "Action", visual = "Visible text"
+
+        var help: String {
+            switch self {
+            case .locate: return "Highlights a control without clicking it."
+            case .action: return "Review the highlighted control before making a change."
+            case .visual: return "Scans one image of this window on your Mac. Text matches are highlights only."
+            }
+        }
+
+        var placeholder: String {
+            switch self {
+            case .locate: return "Show me where to export"
+            case .action: return "Fill the Name field with Ada"
+            case .visual: return "Text on the screen"
+            }
+        }
+    }
+    @State private var mode = Mode.locate
     @State private var followUp = ""
     @State private var text = ""
     @FocusState private var editing: Bool
@@ -17,18 +37,31 @@ struct ShowMeView: View {
             }
         case .entry:
             VStack(alignment: .leading, spacing: 8) {
+                Picker("Window request", selection: $mode) {
+                    ForEach(Mode.allCases, id: \.self) { choice in
+                        Text(choice.rawValue).tag(choice)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .onChange(of: mode) { _, _ in
+                    text = ""
+                    editing = true
+                }
                 HStack {
-                    TextField("Show me where to export", text: $text)
+                    TextField(mode.placeholder, text: $text)
                         .textFieldStyle(.roundedBorder)
                         .focused($editing)
-                        .onSubmit { guide.submit(text) }
-                        .accessibilityLabel("Control to locate")
-                    Button("Find") { guide.submit(text) }
+                        .onSubmit(submit)
+                        .accessibilityLabel(mode.rawValue)
+                    Button(mode == .visual ? "Scan window" : mode == .action ? "Review…" : "Find", action: submit)
                         .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         .buttonStyle(.borderedProminent)
                 }
-                Text("Highlights a control without clicking it.")
+                Text(mode == .action ? guide.hint ?? mode.help : mode.help)
                     .font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(2, reservesSpace: true)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .task { editing = true }
         case .message(let message):
@@ -48,11 +81,22 @@ struct ShowMeView: View {
         }
     }
 
+    private func submit() {
+        switch mode {
+        case .locate: guide.submit(text)
+        case .action: guide.submitAction(text)
+        case .visual: guide.submitVisual(text)
+        }
+    }
+
     private func selected(_ control: ShowMeControl, generation: UUID) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Label(control.title, systemImage: control.menu == nil ? "scope" : "menubar.arrow.up.rectangle")
                 .font(.system(size: 14, weight: .medium))
                 .fixedSize(horizontal: false, vertical: true)
+            if control.isVisualHint {
+                Text("Visible text only. Use the app directly.").font(.caption).foregroundStyle(.secondary)
+            }
             HStack {
                 if guide.canSwitch {
                     Button {

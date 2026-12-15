@@ -7,12 +7,17 @@ protocol ShowMeObserving: Sendable {
     func refresh(_ controls: [ShowMeControl]) async throws -> [ShowMeControl]
 }
 
-/// A read-only observer cannot dispatch. Only an explicit, reviewed follow-up uses this capability.
-protocol ShowMePressing: Sendable {
-    func press(_ control: ShowMeControl, revision: UInt64) async throws
+/// The separate capability keeps location-only observers and visual hints read-only.
+protocol WindowActing: Sendable {
+    func perform(_ action: WindowAction, on control: ShowMeControl, revision: UInt64) async throws
 }
 
-struct GuidedPress: Sendable {
+protocol WindowTextFinding: Sendable {
+    func findText(_ request: ShowMeRequest) async throws -> [ShowMeControl]
+}
+
+struct GuidedAction: Sendable {
+    let operation: WindowAction
     let generation: UUID
     let control: ShowMeControl
     let appName: String
@@ -20,26 +25,31 @@ struct GuidedPress: Sendable {
 
     var request: ActionApprovalRequest {
         var tool = ActionToolSpec(descriptor: MCPToolDescriptor(
-            serverID: NativeOpenAction.serverID, serverName: "superkeet", name: "press_control",
-            title: "Press in " + appName, description: "Press the highlighted control once using Accessibility.",
+            serverID: NativeOpenAction.serverID, serverName: "superkeet", name: operation.toolName,
+            title: operation.title + " in " + appName, description: "Use the highlighted control once with Accessibility.",
             risk: .mutating, inputSchemaJSON: "{}"
         ))
         tool.observedTarget = control.title
         tool.requiresReview = true
-        return ActionApprovalRequest(tool: tool, argumentsJSON: "{}")
+        var request = ActionApprovalRequest(tool: tool, argumentsJSON: "{}")
+        if case .fill(let value) = operation { request.replacementText = value }
+        return request
     }
 }
 
 enum ShowMeError: LocalizedError {
-    case permission, window, changed, limit, unsupported, unconfirmed
+    case permission, window, changed, limit, unsupported, unconfirmed, captureDenied, invalidValue, boundary
 
     var errorDescription: String? {
         switch self {
         case .permission: return "Allow Superkeet in System Settings → Privacy & Security → Accessibility, then try again."
         case .window: return "Focus an app window and try again."
         case .changed: return "The window or control changed. Ask again to locate it."
-        case .unsupported: return "This control can’t be pressed here. Use the app directly."
-        case .unconfirmed: return "The app didn’t confirm the press. Check it before trying again."
+        case .unsupported: return "This control doesn’t support that action. Use the app directly."
+        case .unconfirmed: return "I couldn’t verify the result. Check the app before trying again."
+        case .captureDenied: return "Allow Screen Recording for Superkeet to find visible text in this window."
+        case .invalidValue: return "Use a nonempty single line of up to 500 characters in a nonsecure field."
+        case .boundary: return "The scroll area is already at that edge."
         case .limit: return "I couldn’t finish inspecting this window. Try a smaller window or open the relevant panel."
         }
     }
@@ -64,6 +74,10 @@ final class ShowMeController: ObservableObject {
     @Published private(set) var state = State.idle
     @Published private(set) var typingFollowUp = false
     @Published private(set) var hint: String?
+    var hasWindowAction: Bool { requestedAction != nil }
+    var onWindowActionEnded: (() -> Void)?
+    private var requestedAction: WindowAction?
+    private var review: ((GuidedAction) -> Void)?
     private var matches: [ShowMeControl] = []
     var canSwitch: Bool { matches.count == 2 && state.controls.count == 1 }
     var onTargetLost: (() -> Void)?
@@ -92,6 +106,9 @@ final class ShowMeController: ObservableObject {
         task?.cancel()
         task = nil
         observer = nil
+        let wasAction = hasWindowAction
+        requestedAction = nil
+        review = nil
         matches.removeAll()
         typingFollowUp = false
         hint = nil
@@ -102,11 +119,14 @@ final class ShowMeController: ObservableObject {
         onTargetLost = nil
         if state != .idle { state = .idle }
         notify?()
+        if wasAction { onWindowActionEnded?() }
     }
 
     /// Capture before the text field becomes key. A submitted label cannot change the target.
-    func begin(_ request: ShowMeRequest? = nil, expectedPID: pid_t? = nil) {
+    func begin(_ request: ShowMeRequest? = nil, expectedPID: pid_t? = nil, review: ((GuidedAction) -> Void)? = nil) {
         dismiss()
+        self.review = review
+        requestedAction = request?.action
         guard let pid = frontmost(), expectedPID == nil || expectedPID == pid else {
             message(ShowMeError.window.localizedDescription)
             return
@@ -132,16 +152,50 @@ final class ShowMeController: ObservableObject {
         search(ShowMeRequest(typed: text))
     }
 
-    private func search(_ request: ShowMeRequest) {
+    func submitAction(_ text: String) {
+        guard state == .entry else { return }
+        guard let request = ShowMeRequest.windowCommand(text) else {
+            hint = "Try “scroll down”, “click the Save button” or “fill Name with Ada”."
+            return
+        }
+        search(request)
+    }
+
+    func submitVisual(_ text: String) {
+        guard state == .entry else { return }
+        search(ShowMeRequest(visibleText: text), visual: true)
+    }
+
+    private func search(_ request: ShowMeRequest, visual: Bool = false) {
         guard let observer, isCurrent() else { return }
         guard !request.query.isEmpty else {
             message("Name a control, such as “Show me the Export button”.")
             return
         }
+        if case .fill(let value) = request.action, !WindowAction.validValue(value) {
+            message(ShowMeError.invalidValue.localizedDescription)
+            return
+        }
+        requestedAction = request.action
+        hint = nil
         state = .searching
         task = Task { [weak self] in
             do {
-                let controls = try await observer.find(request)
+                var controls: [ShowMeControl]
+                if visual {
+                    guard let finder = observer as? any WindowTextFinding else { throw ShowMeError.unsupported }
+                    controls = try await AsyncTimeout.run(seconds: 10, timeoutError: ShowMeError.limit) {
+                        try await finder.findText(request)
+                    }
+                } else {
+                    controls = try await observer.find(request)
+                    // Give newly opened panels a short chance to render. Never retry a write.
+                    if controls.isEmpty, request.action != nil {
+                        try await Task.sleep(for: .milliseconds(150))
+                        guard self?.isCurrent() == true else { return }
+                        controls = try await observer.find(request)
+                    }
+                }
                 guard let self, self.isCurrent() else { return }
                 if controls.isEmpty {
                     self.message("I couldn’t find that control in \(self.appName). Try its visible label or open the relevant menu.")
@@ -208,7 +262,7 @@ final class ShowMeController: ObservableObject {
         message("Ask me to show a control first.")
     }
 
-    func preparePress(expectedPID: pid_t?) -> GuidedPress? {
+    func prepareAction(_ operation: WindowAction, expectedPID: pid_t?) -> GuidedAction? {
         guard !state.controls.isEmpty, isCurrent(), expectedPID == nil || target == expectedPID else {
             unavailable()
             return nil
@@ -217,31 +271,34 @@ final class ShowMeController: ObservableObject {
             hint = "Choose a number before asking me to click."
             return nil
         }
-        guard control.canRequestPress, observer is any ShowMePressing else {
-            hint = "This is a location hint only. Open the menu or enable the control first."
+        guard control.enabled, !control.isVisualHint, operation.accepts(control),
+              requestedAction == nil || requestedAction == operation, observer is any WindowActing else {
+            hint = "This result is for guidance only. Use the app directly."
             return nil
         }
         hint = nil
         typingFollowUp = false
-        return GuidedPress(generation: generation, control: control, appName: appName, revision: UserInputActivity.shared.actionRevision)
+        return GuidedAction(operation: operation, generation: generation, control: control, appName: appName, revision: UserInputActivity.shared.actionRevision)
     }
 
-    func press(_ action: GuidedPress) async throws {
+    func perform(_ action: GuidedAction) async throws {
         try Task.checkCancellation()
         guard generation == action.generation, state.controls == [action.control],
               UserInputActivity.shared.actionRevision == action.revision, target == frontmost(),
-              let driver = observer as? any ShowMePressing else { throw ShowMeError.changed }
+              let driver = observer as? any WindowActing else { throw ShowMeError.changed }
         // Once committed, never retry or mistake a resulting window change for a stale approval.
         onTargetLost = nil
         task?.cancel()
-        try await driver.press(action.control, revision: action.revision)
+        try await driver.perform(action.operation, on: action.control, revision: action.revision)
     }
 
     private func track(_ controls: [ShowMeControl]) {
         guard let observer else { return }
+        let operation = requestedAction
         let deadline = ContinuousClock.now + (controls.count > 1 ? lifetime * 2 : lifetime)
         let interval = interval
         task = Task { [weak self] in
+            var needsReview = controls.count == 1
             do {
                 while ContinuousClock.now < deadline {
                     guard self?.isCurrent() == true else { return }
@@ -251,6 +308,10 @@ final class ShowMeController: ObservableObject {
                     if self?.state != .showing(current) {
                         if self?.onTargetLost != nil { self?.dismiss(); return }
                         self?.state = .showing(current)
+                    }
+                    if needsReview, let operation {
+                        needsReview = false
+                        if let action = self?.prepareAction(operation, expectedPID: nil) { self?.review?(action) }
                     }
                     try await Task.sleep(for: interval)
                 }
@@ -269,6 +330,9 @@ final class ShowMeController: ObservableObject {
 
     private func message(_ text: String) {
         if onTargetLost != nil { dismiss(); return }
+        let wasAction = hasWindowAction
+        requestedAction = nil
+        review = nil
         matches.removeAll()
         typingFollowUp = false
         hint = nil
@@ -278,5 +342,6 @@ final class ShowMeController: ObservableObject {
             try? await Task.sleep(for: .seconds(8))
             if !Task.isCancelled { self?.dismiss() }
         }
+        if wasAction { onWindowActionEnded?() }
     }
 }

@@ -53,7 +53,7 @@ struct ActionHUDView: View {
                     } label: {
                         Label("Show Me…", systemImage: "scope")
                     }
-                    .help("Type a control to locate in the current window. This ends voice capture.")
+                    .help("Find a control, review an action or scan visible text. This ends voice capture.")
                 } else if guide.state != .idle, isListening, !hasQuestion, !agent.isRunning {
                     Button("Hide guidance") { guide.dismiss() }
                 }
@@ -147,6 +147,7 @@ struct ActionHUDView: View {
             approvalContent(pending)
         } else if guide.state != .idle {
             ShowMeView(guide: guide, reply: agent.submitGuidanceReply)
+                .id(guide.generation)
         } else if agent.phase.isActive {
             ActionHUDBody(
                 note: agent.liveMessage.isEmpty ? nil : .progress(agent.liveMessage),
@@ -233,6 +234,18 @@ struct ActionHUDView: View {
                     .font(.system(size: 13, weight: .medium))
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
+            }
+
+            if let replacement = pending.replacementText {
+                ScrollView {
+                    Text(verbatim: replacement)
+                        .font(.system(.body, design: .monospaced))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 90)
+                .padding(8)
+                .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+                .accessibilityLabel("New field contents")
             }
 
             HStack(spacing: 8) {

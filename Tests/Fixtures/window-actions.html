@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Superkeet window actions fixture</title>
+<style>
+  :root { font: 16px system-ui; color-scheme: light dark }
+  body { max-width: 46rem; margin: 2rem auto; padding: 0 1rem }
+  form { display: grid; gap: .75rem; grid-template-columns: 1fr 1fr }
+  input, button { box-sizing: border-box; font: inherit; padding: .4rem; width: 100% }
+  section { height: 8rem; overflow-y: scroll; margin-block: 1rem; border: 1px solid; padding-inline: 1rem }
+  canvas { max-width: 100%; background: #113751; border-radius: .6rem }
+  pre { font-size: .9rem; white-space: pre-wrap; overflow-wrap: anywhere }
+</style>
+<h1>Window actions</h1>
+<p>Local test only. Use sample data. Reload to reset.</p>
+<form autocomplete="off">
+  <label>First copy<input aria-label="Name" placeholder="Name" id="first" value="original"></label>
+  <label>Second copy<input aria-label="Name" placeholder="Name" id="second" value="second"></label>
+  <label>City<input id="city" aria-label="City" placeholder="City"></label>
+  <label>Protected<input type="password" aria-label="Protected" disabled></label>
+  <button type="button" id="save">Save</button>
+  <button type="submit">Submit</button>
+</form>
+<section aria-label="Sample list" tabindex="0"></section>
+<canvas width="360" height="76" aria-hidden="true"></canvas>
+<pre></pre>
+<script>
+  const byId = id => document.getElementById(id)
+  const list = document.querySelector('section')
+  for (let i = 1; i <= 30; i++) {
+    const row = document.createElement('p')
+    row.textContent = 'Row ' + i
+    list.append(row)
+  }
+  const context = document.querySelector('canvas').getContext('2d')
+  context.fillStyle = 'white'
+  context.font = 'bold 32px system-ui'
+  context.fillText('Aurora', 24, 48)
+  let saves = 0, submits = 0
+  byId('save').onclick = () => saves++
+  document.querySelector('form').onsubmit = event => {
+    event.preventDefault()
+    submits++
+  }
+  const output = document.querySelector('pre')
+  function showState() {
+    const state = {
+      focus: document.activeElement.id,
+      first: byId('first').value,
+      second: byId('second').value,
+      city: byId('city').value,
+      scrollPercent: Math.round(list.scrollTop / (list.scrollHeight - list.clientHeight) * 100),
+      saves, submits
+    }
+    const report = JSON.stringify(state, null, 2)
+    if (output.textContent !== report) output.textContent = report
+  }
+  showState()
+  setInterval(showState, 100)
+</script>
+</html>

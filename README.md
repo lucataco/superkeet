@@ -21,6 +21,7 @@ All transcription runs on-device through NVIDIA's Parakeet TDT 0.6B model via ON
 - Setup diagnostics for microphone access, engine presence, runtime directory, and daemon state
 - Optional **Actions Mode** that turns a spoken command into tool calls on local MCP servers, planned on-device and approved by you, or auto-approved if you choose
 - **Show Me** highlights a control in the current window. Say “Show me where to export” or choose **Show Me…** in the menu bar to type a label. The overlay lets clicks pass through.
+- **Window actions** use macOS Accessibility to focus and fill fields, press buttons, choose menu items and scroll. Speak a command or choose **Show Me… → Action** to review it. **Visible text** can highlight text on a custom canvas with a one-time local capture.
 - **Instant app launch** in Actions Mode: “let's open Chrome and…” opens Chrome while you are still speaking, spotting the app name in the engine's own interim text (parakeet-cli 0.1.7) or, on older engines, Apple's on-device recogniser
 - **Loosely worded commands**: “I need the calculator” and “start a fresh document” are read by an on-device model (or a local Ollama decision model) and run as built-in actions, only on words you said
 - **Compact pill**: while Actions Mode listens, one line under the notch shows what you are saying and what just happened

@@ -1,15 +1,28 @@
 import AppKit
+import CryptoKit
 
 /// AX references stay on this actor. Only the matched labels and geometry reach the HUD.
-actor ShowMeObserver: ShowMeObserving, ShowMePressing {
+actor ShowMeObserver: ShowMeObserving, WindowActing, WindowTextFinding {
     private struct Reference {
         let element: AXUIElement
         let menuBarItem: AXUIElement?
         let role: String
     }
 
+    enum Mutation: Equatable, Sendable {
+        case press, focus
+        case replace(String)
+        case scroll(Double)
+    }
+
+    typealias Dispatch = @Sendable (AXUIElement, Mutation, pid_t, UInt64) throws -> Void
     private let pid: pid_t
-    private let performPress: @Sendable (AXUIElement, pid_t, UInt64) throws -> Void
+    private let dispatch: Dispatch
+    private var baselineID: Int?
+    private var operation: WindowAction?
+    private var fieldFingerprint: SHA256.Digest?
+    private var scrollbar: (element: AXUIElement, position: Double)?
+    private var visualSnapshot: (bounds: CGRect, revision: UInt64)?
     private let reader: any ShowMeAXReading
     private let app: AXUIElement
     private var window: AXUIElement?
@@ -23,9 +36,9 @@ actor ShowMeObserver: ShowMeObserving, ShowMePressing {
     private static let labels = ["AXTitle", "AXDescription", "AXHelp", "AXPlaceholderValue"]
 
     init(pid: pid_t, reader: any ShowMeAXReading = SystemShowMeAXReader(),
-         performPress: @escaping @Sendable (AXUIElement, pid_t, UInt64) throws -> Void = ShowMeObserver.systemPress) {
+         dispatch: @escaping Dispatch = ShowMeObserver.systemDispatch) {
         self.pid = pid
-        self.performPress = performPress
+        self.dispatch = dispatch
         self.reader = reader
         app = AXUIElementCreateApplication(pid)
     }
@@ -37,10 +50,26 @@ actor ShowMeObserver: ShowMeObserving, ShowMePressing {
         window = focused
     }
 
+    func findText(_ request: ShowMeRequest) async throws -> [ShowMeControl] {
+        let bounds = try currentBounds()
+        let revision = UserInputActivity.shared.actionRevision
+        let matches = try await WindowTextFinder.find(request, pid: pid, bounds: bounds)
+        guard try currentBounds() == bounds, revision == UserInputActivity.shared.actionRevision else { throw ShowMeError.changed }
+        visualSnapshot = (bounds, revision)
+        references.removeAll()
+        return matches
+    }
+
     func find(_ request: ShowMeRequest) throws -> [ShowMeControl] {
         let bounds = try currentBounds()
         guard let window else { throw ShowMeError.window }
         references.removeAll()
+        baselineID = nil
+        operation = request.action
+        fieldFingerprint = nil
+        scrollbar = nil
+        visualSnapshot = nil
+        if operation?.isMenu == true { return try menuMatches(request, deadline: .now + .seconds(1.5)) }
         var queue = [window]
         var index = 0
         var controls: [ShowMeControl] = []
@@ -54,8 +83,9 @@ actor ShowMeObserver: ShowMeObserving, ShowMePressing {
             let fields = reader.attributes(element, ["AXRole", "AXHidden", "AXSubrole"])
             guard let role = fields["AXRole"] as? String, fields["AXHidden"] as? Bool != true,
                   fields["AXSubrole"] as? String != "AXSecureTextField" else { continue }
-            if Self.roles.contains(role), let rect = frame(element), rect.intersects(bounds),
-               let title = label(element) {
+            if eligible(role), let rect = frame(element), rect.intersects(bounds),
+               let title = controlLabel(role, fields: reader.attributes(element, Self.labels)),
+               role != "AXScrollArea" || elementAttribute(element, "AXVerticalScrollBar") != nil {
                 controls.append(ShowMeControl(id: index, label: title, role: role, frame: rect.intersection(bounds)))
                 references[index] = Reference(element: element, menuBarItem: nil, role: role)
             }
@@ -68,12 +98,28 @@ actor ShowMeObserver: ShowMeObserving, ShowMePressing {
         }
         guard !truncated else { throw ShowMeError.limit }
         var matches = request.matches(in: controls)
-        if matches.isEmpty {
+        if matches.isEmpty, operation == nil {
             matches = try menuMatches(request, deadline: deadline)
         }
         let kept = Set(matches.map(\.id))
         references = references.filter { kept.contains($0.key) }
         return matches
+    }
+
+    private func eligible(_ role: String) -> Bool {
+        switch operation {
+        case .scroll: return role == "AXScrollArea"
+        case .focus, .fill: return ["AXTextField", "AXSearchField", "AXTextArea"].contains(role)
+        case .press: return ["AXButton", "AXPopUpButton", "AXMenuButton"].contains(role)
+        default: return Self.roles.contains(role)
+        }
+    }
+
+    private func controlLabel(_ role: String, fields: [String: Any]) -> String? {
+        if let title = label(fields) { return title }
+        if role == "AXScrollArea" { return "Scroll area" }
+        if role == "AXTextArea", operation != nil { return "Document" }
+        return nil
     }
 
     /// An app can expose its closed File menu through AX. Point at the menu heading and
@@ -86,9 +132,11 @@ actor ShowMeObserver: ShowMeObserving, ShowMePressing {
             try Task.checkCancellation()
             guard ContinuousClock.now < deadline else { throw ShowMeError.limit }
             guard let name = label(heading), let rect = frame(heading) else { continue }
+            if case .choose(let menu) = operation, name.localizedCaseInsensitiveCompare(menu) != .orderedSame { continue }
             candidates.append(ShowMeControl(id: index, label: name, role: "AXMenuBarItem", frame: rect))
             references[index] = Reference(element: heading, menuBarItem: heading, role: "AXMenuBarItem")
             index += 1
+            if operation == .openMenu { continue }
             guard let menu = reader.children(heading, limit: 1).first else { continue }
             for item in reader.children(menu, limit: 100) {
                 try Task.checkCancellation()
@@ -103,13 +151,21 @@ actor ShowMeObserver: ShowMeObserving, ShowMePressing {
     }
 
     func refresh(_ controls: [ShowMeControl]) throws -> [ShowMeControl] {
+        guard reader.trusted else { throw ShowMeError.permission }
         let bounds = try currentBounds()
+        if let visualSnapshot {
+            guard visualSnapshot.bounds == bounds, visualSnapshot.revision == UserInputActivity.shared.actionRevision,
+                  controls.allSatisfy(\.isVisualHint) else { throw ShowMeError.changed }
+            return controls
+        }
         return try controls.map { control in
             try Task.checkCancellation()
             guard let ref = references[control.id] else { throw ShowMeError.changed }
-            let values = reader.attributes(ref.element, ["AXRole", "AXEnabled", "AXHidden", "AXWindow"] + Self.labels)
+            let values = reader.attributes(ref.element, ["AXRole", "AXEnabled", "AXHidden", "AXWindow", "AXSubrole"] + Self.labels)
             guard values["AXRole"] as? String == ref.role, values["AXHidden"] as? Bool != true,
-                  label(values) == control.label, let rect = frame(ref.menuBarItem ?? ref.element) else { throw ShowMeError.changed }
+                  values["AXSubrole"] as? String != "AXSecureTextField",
+                  controlLabel(ref.role, fields: values) == control.label,
+                  let rect = frame(ref.menuBarItem ?? ref.element) else { throw ShowMeError.changed }
             var current = control
             if ref.menuBarItem == nil {
                 guard let window, let owner = values["AXWindow"], CFEqual(owner as CFTypeRef, window),
@@ -119,35 +175,148 @@ actor ShowMeObserver: ShowMeObserving, ShowMePressing {
                 current.frame = rect
             }
             current.enabled = values["AXEnabled"] as? Bool ?? true
+            if controls.count == 1, current.enabled {
+                if baselineID != control.id {
+                    fieldFingerprint = nil
+                    scrollbar = nil
+                    baselineID = control.id
+                }
+                // Fingerprint a selected field once. Read it again only at dispatch.
+                if fieldFingerprint == nil { try checkBaseline(ref) }
+            }
             return current
         }
     }
 
-    /// Keep the original AX reference through approval. Never click coordinates, a
-    /// substitute result or a closed menu command represented by its heading.
-    func press(_ control: ShowMeControl, revision: UInt64) throws {
+    private func checkBaseline(_ ref: Reference) throws {
+        switch operation {
+        case .fill:
+            guard let current = reader.attribute(ref.element, "AXValue") as? String else { throw ShowMeError.unsupported }
+            let digest = SHA256.hash(data: Data(current.utf8))
+            if let fieldFingerprint, fieldFingerprint != digest { throw ShowMeError.changed }
+            fieldFingerprint = digest
+        case .scroll:
+            guard let bar = elementAttribute(ref.element, "AXVerticalScrollBar"),
+                  reader.attribute(bar, "AXRole") as? String == "AXScrollBar",
+                  let position = reader.attribute(bar, "AXValue") as? Double, (0...1).contains(position) else {
+                throw ShowMeError.unsupported
+            }
+            if let scrollbar, !CFEqual(bar, scrollbar.element) || scrollbar.position != position { throw ShowMeError.changed }
+            scrollbar = (bar, position)
+        default: break
+        }
+    }
+
+    private func validateMenu(_ control: ShowMeControl, _ ref: Reference) throws {
+        guard let heading = ref.menuBarItem, let bar = elementAttribute(app, "AXMenuBar"),
+              reader.children(bar, limit: 24).contains(where: { CFEqual($0, heading) }),
+              label(heading) == (control.menu ?? control.label),
+              reader.attribute(heading, "AXEnabled") as? Bool == true else { throw ShowMeError.changed }
+        if control.menu != nil {
+            guard let menu = reader.children(heading, limit: 1).first,
+                  reader.children(menu, limit: 100).contains(where: { CFEqual($0, ref.element) }) else { throw ShowMeError.changed }
+        }
+    }
+
+    /// Revalidate the exact AX reference and its prior state, then consume it before dispatch.
+    func perform(_ action: WindowAction, on control: ShowMeControl, revision: UInt64) async throws {
         try Task.checkCancellation()
         guard reader.trusted else { throw ShowMeError.permission }
-        guard control.canRequestPress, let ref = references[control.id], ref.role == control.role,
-              ref.menuBarItem == nil, try refresh([control]) == [control],
-              reader.attribute(ref.element, "AXEnabled") as? Bool == true,
-              reader.attribute(ref.element, "AXSubrole") as? String != "AXSecureTextField" else { throw ShowMeError.changed }
+        guard !control.isVisualHint, control.enabled, action.accepts(control),
+              (operation ?? .press) == action, let ref = references[control.id], ref.role == control.role,
+              try refresh([control]) == [control] else { throw ShowMeError.changed }
+        // Scroll areas are containers. The writable target is their vertical bar.
+        if ref.role != "AXScrollArea", reader.attribute(ref.element, "AXEnabled") as? Bool != true {
+            throw ShowMeError.changed
+        }
+        let mutation: Mutation
+        var target = ref.element
+        switch action {
+        case .choose, .openMenu:
+            try validateMenu(control, ref)
+            mutation = .press
+        case .press:
+            guard ref.menuBarItem == nil else { throw ShowMeError.changed }
+            mutation = .press
+        case .focus: mutation = .focus
+        case .fill(let value):
+            guard WindowAction.validValue(value) else { throw ShowMeError.invalidValue }
+            try checkBaseline(ref)
+            mutation = .replace(value)
+        case .scroll(let direction):
+            guard let scrollbar, reader.attribute(scrollbar.element, "AXEnabled") as? Bool != false else {
+                throw ShowMeError.changed
+            }
+            let next = direction.destination(from: scrollbar.position)
+            guard next != scrollbar.position else { throw ShowMeError.boundary }
+            mutation = .scroll(next)
+            target = scrollbar.element
+        }
         _ = try currentBounds()
         try Task.checkCancellation()
         guard revision == UserInputActivity.shared.actionRevision else { throw ShowMeError.changed }
         references.removeAll()
-        try performPress(ref.element, pid, revision)
+        try dispatch(target, mutation, pid, revision)
+        guard mutation != .press else { return }
+        let deadline = ContinuousClock.now + .milliseconds(500)
+        repeat {
+            try Task.checkCancellation()
+            guard revision == UserInputActivity.shared.actionRevision, reader.trusted,
+                  (try? currentBounds()) != nil, let window, let owner = elementAttribute(ref.element, "AXWindow"),
+                  CFEqual(window, owner), reader.attribute(ref.element, "AXRole") as? String == ref.role,
+                  reader.attribute(ref.element, "AXSubrole") as? String != "AXSecureTextField" else {
+                throw ShowMeError.unconfirmed
+            }
+            if case .scroll = mutation {
+                guard let current = elementAttribute(ref.element, "AXVerticalScrollBar"), CFEqual(current, target) else {
+                    throw ShowMeError.unconfirmed
+                }
+            }
+            if verified(mutation, target: target) { return }
+            try await Task.sleep(for: .milliseconds(40))
+        } while ContinuousClock.now < deadline
+        throw ShowMeError.unconfirmed
     }
 
-    private static func systemPress(_ element: AXUIElement, pid: pid_t, revision: UInt64) throws {
+    private func verified(_ mutation: Mutation, target: AXUIElement) -> Bool {
+        switch mutation {
+        case .focus: return reader.attribute(target, "AXFocused") as? Bool == true
+        case .replace(let value): return reader.attribute(target, "AXValue") as? String == value
+        case .scroll(let next):
+            guard let current = reader.attribute(target, "AXValue") as? Double, let scrollbar else { return false }
+            return current != scrollbar.position && abs(current - next) < 0.01
+        case .press: return false
+        }
+    }
+
+    private static func systemDispatch(_ element: AXUIElement, _ mutation: Mutation, pid: pid_t, revision: UInt64) throws {
+        let change: (String, CFTypeRef)?
+        switch mutation {
+        case .press: change = nil
+        case .focus: change = ("AXFocused", kCFBooleanTrue)
+        case .replace(let value): change = ("AXValue", value as CFString)
+        case .scroll(let value): change = ("AXValue", NSNumber(value: value))
+        }
+        if let change {
+            var writable = DarwinBoolean(false)
+            guard AXUIElementIsAttributeSettable(element, change.0 as CFString, &writable) == .success, writable.boolValue else {
+                throw ShowMeError.unsupported
+            }
+        }
         var owner: pid_t = 0
         guard AXUIElementGetPid(element, &owner) == .success, owner == pid,
               NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
               UserInputActivity.shared.actionRevision == revision else { throw ShowMeError.changed }
         try Task.checkCancellation()
-        switch AXUIElementPerformAction(element, kAXPressAction as CFString) {
+        let result: AXError
+        if let change {
+            result = AXUIElementSetAttributeValue(element, change.0 as CFString, change.1)
+        } else {
+            result = AXUIElementPerformAction(element, kAXPressAction as CFString)
+        }
+        switch result {
         case .success: return
-        case .actionUnsupported: throw ShowMeError.unsupported
+        case .actionUnsupported, .attributeUnsupported: throw ShowMeError.unsupported
         default: throw ShowMeError.unconfirmed
         }
     }

@@ -3,6 +3,17 @@ import Foundation
 /// A location question owns the whole utterance. Never pass its remainder to the action planner.
 struct ShowMeRequest: Equatable, Sendable {
     let query: String
+    let action: WindowAction?
+
+    init(visibleText: String) {
+        query = visibleText.trimmingCharacters(in: .whitespacesAndNewlines)
+        action = nil
+    }
+
+    init(query: String, action: WindowAction) {
+        self.query = query
+        self.action = action
+    }
 
     private static let location = try? NSRegularExpression(
         pattern: #"\A(?:(?:show me |tell me )?(?:where(?:'s| is| are| can i| do i| to| i can| i should)?|how (?:do i|can i|to))|point (?:out|to)|show me the location of)\b"#,
@@ -24,6 +35,9 @@ struct ShowMeRequest: Equatable, Sendable {
     /// "Show me Notes" may grow into "show me Notes' export button".
     static func defersEarlyActions(_ text: String) -> Bool {
         let words = clean(text)
+        if words.hasPrefix("fill ") || words.hasPrefix("focus ") || words.hasPrefix("choose ") || words.hasPrefix("scroll ") { return true }
+        if words.hasSuffix(" menu"), words.hasPrefix("open ") || words.hasPrefix("select ") { return true }
+        if words.hasSuffix(" button"), words.hasPrefix("click ") || words.hasPrefix("press ") { return true }
         if words.hasPrefix("show me ") || words.hasPrefix("highlight ") { return true }
         return location?.firstMatch(in: words, range: NSRange(words.startIndex..., in: words)) != nil
     }
@@ -51,6 +65,7 @@ struct ShowMeRequest: Equatable, Sendable {
     }
 
     private init(target: String) {
+        action = nil
         var words = target.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
         for prefix in ["i can ", "to ", "find ", "click ", "the "] where words.hasPrefix(prefix) {
             words.removeFirst(prefix.count)
@@ -68,6 +83,15 @@ struct ShowMeRequest: Equatable, Sendable {
     }
 
     func matches(in controls: [ShowMeControl]) -> [ShowMeControl] {
+        if let action {
+            return controls.filter { control in
+                guard control.frame.isUsableControlFrame, action.accepts(control) else { return false }
+                if case .scroll = action { return true }
+                if action == .press, !["AXButton", "AXPopUpButton", "AXMenuButton"].contains(control.role) { return false }
+                let dots = CharacterSet(charactersIn: "….")
+                return control.label.trimmingCharacters(in: dots).localizedCaseInsensitiveCompare(query.trimmingCharacters(in: dots)) == .orderedSame
+            }.sorted { ($0.frame.minY, $0.frame.minX, $0.id) < ($1.frame.minY, $1.frame.minX, $1.id) }
+        }
         let wanted = Self.tokens(query)
         guard !wanted.isEmpty else { return [] }
         var exact: [ShowMeControl] = []
@@ -95,7 +119,8 @@ struct ShowMeControl: Identifiable, Equatable, Sendable {
     var enabled = true
     var menu: String?
 
-    var canRequestPress: Bool { enabled && menu == nil && role != "AXMenuBarItem" }
+    var isVisualHint: Bool { role == "VisualText" }
+    var canRequestPress: Bool { enabled && menu == nil && !isVisualHint && role != "AXMenuBarItem" && role != "AXScrollArea" }
 
     var title: String {
         let path = menu.map { "\($0) › \(label)" } ?? label
