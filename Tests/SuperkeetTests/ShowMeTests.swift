@@ -205,7 +205,14 @@ final class ShowMeControllerTests: XCTestCase {
         try await wait { selected.state.controls.count == 2 }
         selected.choose(2, generation: selected.generation)
         try await wait { selected.state.controls.count == 1 }
+        let entry = makeGuide(GuideFixture([]))
+        defer { entry.dismiss() }
+        entry.begin()
+        try await wait { entry.state == .entry }
         let frame = VStack(spacing: 18) {
+            ActionHUDCard(header: .init(icon: .idle, title: "Show Me", subtitle: "Fixture", button: "Dismiss"), content: {
+                ShowMeView(guide: entry, reply: { _, _ in })
+            })
             ActionHUDCard(header: .init(icon: .idle, title: "Which one?", subtitle: "Fixture", button: "Dismiss"), content: {
                 ShowMeView(guide: guide, reply: { _, _ in })
             })
@@ -220,10 +227,15 @@ final class ShowMeControllerTests: XCTestCase {
                 }
             }
         }.padding(24).background(Color(white: 0.15)).environment(\.colorScheme, .dark)
-        let renderer = ImageRenderer(content: frame)
-        renderer.scale = 2
-        let image = try XCTUnwrap(renderer.cgImage)
-        let data = try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
+        // Render AppKit-backed text fields and the segmented picker as well as SwiftUI.
+        let host = NSHostingView(rootView: frame)
+        host.frame = CGRect(origin: .zero, size: host.fittingSize)
+        let window = NSPanel(contentRect: host.bounds, styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
         let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent(".build/hud-renders")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -300,7 +312,7 @@ final class ShowMeObserverTests: XCTestCase {
     func testNativePressRechecksTheOriginalElementAndNeverRetries() async throws {
         let tree = WindowTree()
         let calls = OSAllocatedUnfairLockBox<[pid_t]>([])
-        let observer = ShowMeObserver(pid: 1, reader: tree, performPress: { element, _, _ in
+        let observer = ShowMeObserver(pid: 1, reader: tree, dispatch: { element, _, _, _ in
             var id: pid_t = 0
             AXUIElementGetPid(element, &id)
             calls.mutate { $0.append(id) }
@@ -311,14 +323,14 @@ final class ShowMeObserverTests: XCTestCase {
         let revision = UserInputActivity.shared.actionRevision
         tree.offset.mutate { $0 = 30 }
         do {
-            try await observer.press(original, revision: revision)
+            try await observer.perform(.press, on: original, revision: revision)
             XCTFail("Moved control was pressed")
         } catch ShowMeError.changed { }
         let current = try await observer.refresh(matches)
         let target = try XCTUnwrap(current.first)
-        try await observer.press(target, revision: revision)
+        try await observer.perform(.press, on: target, revision: revision)
         do {
-            try await observer.press(target, revision: revision)
+            try await observer.perform(.press, on: target, revision: revision)
             XCTFail("Consumed control was pressed again")
         } catch ShowMeError.changed { }
         XCTAssertEqual(calls.value, [3])

@@ -78,7 +78,7 @@ final class AgentSessionController: ObservableObject {
     private var lastPlannerPrewarm: ContinuousClock.Instant?
 
     private enum DirectStep {
-        case press(GuidedPress)
+        case guided(GuidedAction)
         case replace(NativeOpenAction)
     }
 
@@ -173,6 +173,14 @@ final class AgentSessionController: ObservableObject {
         // Only the shared controller reads the setting; one built by hand has no router unless given one.
         self.intentRouterFactory = intentRouterFactory ?? { nil }
         self.isListeningSessionActive = isListeningSessionActive ?? { ListeningSessionController.shared.isActive }
+        self.guidance.onWindowActionEnded = { [weak self] in
+            // Dismissal can happen inside finish or Stop All. Let those finish clearing
+            // their state before resuming work queued during an unanswered lookup.
+            Task { @MainActor [weak self] in
+                guard let self, !self.isRunning, !self.guidance.hasWindowAction else { return }
+                self.startNextCommand()
+            }
+        }
     }
 
     @MainActor
@@ -264,14 +272,14 @@ final class AgentSessionController: ObservableObject {
             steer(steering, text: trimmed, recordingPID: recordingPID)
             return
         }
-        let request = ShowMeRequest.spoken(trimmed, installed: { resolveApp($0) != nil })
+        let request = ShowMeRequest.spoken(trimmed, installed: { resolveApp($0) != nil }) ?? ShowMeRequest.windowCommand(trimmed)
         if request != nil { handoff?.cancelSteps() }
         if let reading = handoff?.reading {
             let plan = CommandDecomposer.decompose(trimmed)
             if isRunning || plan.isCompound || reading.clause != plan.clauses.first?.text { reading.task.cancel() }
         }
         let handoff = request == nil && handoff?.isEmpty == false ? handoff : nil
-        if isRunning {
+        if isRunning || guidance.hasWindowAction {
             guard queue.count < Self.maximumQueuedCommands else {
                 handoff?.cancelSteps()
                 activityLog.append("Command queue full (\(Self.maximumQueuedCommands) waiting); skipped “\(trimmed)”")
@@ -318,7 +326,7 @@ final class AgentSessionController: ObservableObject {
             }
             beginRun(text, handoff: nil, direct: .replace(action))
         case .other, .choose:
-            if case .press = activeRun?.directStep, guidance.onTargetLost != nil {
+            if case .guided = activeRun?.directStep, guidance.onTargetLost != nil {
                 discardPendingWork(keepingGuide: true)
             }
             guard !isRunning else { return }
@@ -326,8 +334,8 @@ final class AgentSessionController: ObservableObject {
             if case .choose(let choice) = command { number = choice } else { number = nil }
             guidance.selectMatch(number: number, expectedPID: recordingPID)
         case .press:
-            guard !isRunning, settings.actionsEnabled, let press = guidance.preparePress(expectedPID: recordingPID) else { return }
-            beginRun(text, handoff: nil, direct: .press(press))
+            guard !isRunning, settings.actionsEnabled, let action = guidance.prepareAction(.press, expectedPID: recordingPID) else { return }
+            review(action)
         }
     }
 
@@ -350,10 +358,15 @@ final class AgentSessionController: ObservableObject {
         carriedApp = nil
     }
 
+    private func review(_ action: GuidedAction) {
+        guard !isRunning, settings.actionsEnabled, guidance.generation == action.generation else { return }
+        beginRun(action.operation.title, handoff: nil, direct: .guided(action))
+    }
+
     func beginShowMeEntry() {
-        guard !isRunning, settings.actionsEnabled else { return }
+        guard !isRunning, !guidance.hasWindowAction, settings.actionsEnabled else { return }
         reset()
-        guidance.begin()
+        guidance.begin(review: { [weak self] in self?.review($0) })
     }
 
     private func startCommand(_ text: String, handoff: SpeculativeHandoff?, request: ShowMeRequest?, pid: pid_t?) {
@@ -362,7 +375,9 @@ final class AgentSessionController: ObservableObject {
         if let request {
             reset()
             // A newer queued command supersedes an unanswered location question.
-            if queue.isEmpty { guidance.begin(request, expectedPID: pid) } else { startNextCommand() }
+            if request.action != nil || queue.isEmpty {
+                guidance.begin(request, expectedPID: pid, review: { [weak self] in self?.review($0) })
+            } else { startNextCommand() }
             return
         }
         beginRun(text, handoff: handoff)
@@ -371,7 +386,7 @@ final class AgentSessionController: ObservableObject {
     private func beginRun(_ text: String, handoff: SpeculativeHandoff?, direct: DirectStep? = nil) {
         let run = RunContext(budget: handoff?.budget ?? StepBudget(settings: settings))
         run.directStep = direct
-        if case .press = direct {
+        if case .guided = direct {
             guidance.onTargetLost = { [weak self, weak run] in
                 guard let self, let run, self.activeRun === run else { return }
                 self.finish(.failed(ShowMeError.changed.localizedDescription), run: run)
@@ -419,7 +434,7 @@ final class AgentSessionController: ObservableObject {
 
     func forgetCarriedContext() {
         dispatchPrecondition(condition: .onQueue(.main))
-        if case .press = activeRun?.directStep { cancel() }
+        if case .guided = activeRun?.directStep { cancel() }
         queue.removeAll { $0.guidance != nil }
         guidance.dismiss()
         carriedApp = nil
@@ -530,8 +545,8 @@ final class AgentSessionController: ObservableObject {
                 case .replace(let action):
                     result = try await performNative(action, clause: task, run: run)
                     run.lastApp = NativeLaunchedApp(summary: result)
-                case .press(let action):
-                    result = try await pressHighlighted(action, run: run)
+                case .guided(let action):
+                    result = try await performHighlighted(action, run: run)
                 }
                 try requireCurrent(run)
                 finish(.finished(result), run: run)
@@ -612,7 +627,7 @@ final class AgentSessionController: ObservableObject {
         }
     }
 
-    private func pressHighlighted(_ action: GuidedPress, run: RunContext) async throws -> String {
+    private func performHighlighted(_ action: GuidedAction, run: RunContext) async throws -> String {
         let request = action.request
         let started = ContinuousClock.now
         var outcome = "failed"
@@ -634,10 +649,10 @@ final class AgentSessionController: ObservableObject {
         try run.budget.checkControl()
         guard settings.actionsEnabled else { throw ActionExecutionError.cancelled }
         apply(.toolStarted(request.tool), run: run)
-        try await guidance.press(action)
+        try await guidance.perform(action)
         try requireCurrent(run)
         outcome = "succeeded"
-        return "Sent a press to “\(action.control.label)” in \(action.appName)."
+        return action.operation.result(action.control.title, in: action.appName)
     }
 
     private enum StepRoute {
@@ -1231,7 +1246,7 @@ final class AgentSessionController: ObservableObject {
         run.cancelOperations.removeAll()
         for cancel in cancellations { cancel() }
         run.toolResults.removeAll()
-        if case .press = run.directStep {
+        if case .guided = run.directStep {
             guidance.onTargetLost = nil
             guidance.dismiss()
         }

@@ -584,7 +584,7 @@ final class AgentSessionControllerTests: XCTestCase {
     }
 
     func testScreenAndActiveTabRequestsSkipTheNativeIntentModel() async {
-        for text in ["click the blue button", "scroll down", "read this", "inspect the window",
+        for text in ["click Save in Notes", "scroll down in the active tab", "read this", "inspect the window",
                      "summarize this page", "play my playlist", "what time is it in Tokyo?", "in the active Chrome tab find updates"] {
             let reader = FakeIntentRouter()
             reader.readings[text] = RoutedIntent(kind: .nothing)

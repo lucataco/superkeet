@@ -31,7 +31,8 @@ Focus the window you want help with. Use the Actions shortcut and say
 the menu bar or expand the Actions pill and choose **Show Me…**. This ends
 voice capture. Type a label such as **Export** or a location question and
 press Return. Superkeet remembers the focused window before the text field
-takes keyboard focus. Text in this field can only locate controls.
+takes keyboard focus. The default **Find** mode only locates controls.
+Choose **Action** to review a change or **Visible text** to scan one window.
 
 - A blue outline follows the matching control. Orange means it is disabled.
   The outline lets clicks pass through to the app. Say **“the second one”**
@@ -43,7 +44,7 @@ takes keyboard focus. Text in this field can only locate controls.
 - The highlight clears when you change apps or focused windows, start another
   command, dismiss the result or press Escape. One match stays visible for
   15 seconds. The choice card allows 30 seconds. Escape also stops listening.
-- The location request stays local. Superkeet uses macOS Accessibility to read
+- **Find** stays local. Superkeet uses macOS Accessibility to read
   control labels and positions. It does not capture screenshots, read field
   values, invoke the planner, run MCP tools or fall back to web search.
   Enable **System Settings → Privacy & Security → Accessibility → Superkeet**
@@ -86,6 +87,79 @@ types the word. When live transcripts are available, a current stop or wait
 phrase can cancel work after 300 ms of silence, even during approval. Presses
 and replacements wait for the final command.
 
+### Native window actions
+
+Focus the intended window, then say one of the following commands. To use
+the keyboard, choose **Show Me… → Action**, type the command and choose
+**Review…**. Each request uses macOS Accessibility and works without an MCP
+server. Use one command at a time and name the control as it appears in the app.
+
+| Request | What happens after approval |
+|---|---|
+| “Focus the Name field” | Moves keyboard focus to the named text field and checks that it received focus. |
+| “Fill the Name field with Ada Lovelace” | Replaces the entire field with the reviewed text and checks the result. |
+| “Click the Save button” | Sends one Accessibility press to the matching button. |
+| “Open the File menu” | Presses the File heading in the menu bar. |
+| “Choose Export from the File menu” | Presses the Export item directly under File. Use the menu heading and item name together. |
+| “Scroll down” or “Scroll up” | Moves a writable vertical scrollbar by 15% of its range, then checks the position. |
+| “Scroll to the top” or “Scroll to the bottom” | Goes to the corresponding end of the scroll area. |
+
+If several controls match, pick a number before approving. A new selection
+invalidates the previous approval. If the app, window, control or position
+changes during review, ask again. Each action requires one-time review,
+including under **Just Do It**. The app can accept a button or menu press
+without completing the operation. Check the resulting dialog or document.
+Superkeet never retries a write when the outcome is uncertain.
+
+**Fill** accepts one line of up to 500 characters. Everything after “with”
+is field content, including punctuation and words such as “then open”.
+Use quotes around the value to separate it from sentence punctuation.
+Superkeet reads the selected field locally to detect intervening changes
+and check the result. It sends no Return key or submit command. The app may
+react to a value change on its own. Secure fields are excluded. An unlabeled
+text area can be addressed as “Document”. Review the highlight carefully
+because filling a document replaces its contents.
+
+These commands require exact accessible labels, enabled controls and
+support for the requested Accessibility action. Nested menu items and
+custom scroll views without a writable vertical scrollbar may be unavailable.
+A failed lookup stops locally. It never triggers a coordinate click or a
+web search. Other requests, such as browser-tab actions and compound tasks,
+can still use the configured planner and tools.
+
+### Find text on a custom canvas
+
+Choose **Show Me… → Visible text**, enter the words to locate and select
+**Scan window**. This is an explicit, one-time screen capture. macOS may
+ask for Screen Recording access. Superkeet uses ScreenCaptureKit for the
+focused window and Apple Vision for local text recognition. It requires
+one matching window from the same app. It discards the image after the
+lookup and sends no pixels or recognized text to a model or tool server.
+
+These highlights mark text in a snapshot. They can become stale when a
+canvas redraws. They cannot be pressed through Superkeet. Scan again after
+a change. **Find** and **Action** never turn on image capture automatically.
+
+### Check the result on a Mac
+
+The [local window fixture](../Tests/Fixtures/window-actions.html) contains
+sample data, a scrollable list, a canvas and live counters. Open it in a
+browser tab. No server or network connection is needed. Use a disposable
+TextEdit document for the document check.
+
+| Check | Expected result |
+|---|---|
+| In a blank TextEdit window, focus the Document field and fill Document with Draft | The document contains only “Draft”. If the text area has a label, use that label. |
+| In the fixture, focus the City field | The report shows `focus` as `city`. |
+| Fill Name with Ada, choose the second match, then say “the other one” before approval | The first value changes to Ada after the new approval. The second stays unchanged. |
+| Scroll to the bottom, choosing the Sample list if asked | The report shows `scrollPercent` near 100. |
+| Click the Save button once | `saves` increases by one and `submits` stays zero. |
+| Scan for “Aurora” in Visible text, then say “click it” | Only the drawn word is highlighted. No press is offered. |
+
+The automated tests use simulated Accessibility elements. Run
+`SUPERKEET_RENDER_HUD=1 swift test --filter 'WindowActionTests|ShowMeControllerTests.testRenderGuidance'`
+to include the off-screen HUD and Vision checks. They do not capture the desktop.
+
 ## How it works
 
 ```text
@@ -93,7 +167,7 @@ Run an Action hotkey (default ⌥⇧Space)
     └── Speech → Parakeet (local, unchanged)
             └── AgentSessionController
                     ├── ActionSteering     → local corrections and interruptions
-                    ├── ShowMeController   → read-only lookup and separately approved presses
+                    ├── ShowMeController   → read-only lookup and separately approved window actions
                     ├── NativeActionExecutor → simple app/URL opens via NSWorkspace
                     ├── Intent router      → reads loosely worded clauses (optional)
                     ├── MCPClientManager   → local MCP server processes (stdio)
@@ -204,9 +278,8 @@ Every request can run with the built-in tools when no MCP server is enabled or
 no MCP tools are available: “I need the calculator” is planned with `open_app`
 on offer instead of stopping at a setup error. When the planner answers such a
 request in words without using a tool, the result shows its answer followed by a
-hint (“On its own Superkeet can open apps and websites, search, press shortcuts
-and type. For anything inside an app, turn on an MCP server in Settings >
-Actions.”) and lists no action, because none ran. Only a request scoped to the
+hint about native window actions and MCP servers. It lists no action because
+none ran. Only a request scoped to the
 active browser tab still stops with **“No MCP servers are enabled”**, since it
 cannot start without its server.
 
@@ -310,7 +383,8 @@ Each step is then carried out in order, trying the cheapest route first:
    A URL step with no browser uses the browser an earlier step opened.
 3. **Shortcut recipe.** See the table above.
 4. **Intent router.** The router chosen in Settings ▸ Actions reads ambiguous
-   requests that might match a built-in action. Clicks, scrolling, screen
+   requests that might match a built-in action. Standalone native window
+   commands are handled before this step. Other clicks, scrolling, screen
    inspection, active-tab commands, playback and direct factual questions
    skip this model call and go to the planner. Standalone follow-ups and
    interruptions are handled locally before routing.
@@ -1192,9 +1266,8 @@ use the shared connection when it finishes starting.
 
 ## Known limitations
 
-- **No vision.** The on-device model accepts text only, so it cannot consume
-  screenshots. Computer-use servers work only through their accessibility/element
-  tree tools, not pixel-based vision.
+- **Image access.** The planner receives text and element trees. The optional
+  **Visible text** lookup runs separately and can only highlight text.
 - **Context window.** The on-device model has a small context (4,096 tokens on
   macOS 26.0; 8,192 was measured on a later system). Superkeet measures the real
   cost of each tool definition and only keeps the task-relevant subset that
@@ -1227,6 +1300,6 @@ use the shared connection when it finishes starting.
 | “Could not find 'cua-driver'” | Run the Cua Driver installer above, or set the command to `~/.local/bin/cua-driver` |
 | Action says it needs macOS 26 | Update macOS and enable Apple Intelligence |
 | “No MCP tools are available” | Add and enable a server, then **Reconnect All** |
-| A result ends with “On its own Superkeet can open apps and websites…” | The request needed more than a built-in action; enable an MCP server for it |
+| A result ends with “Try a window action…” | Name the field, button or menu in a standalone request, or enable an MCP server for the task |
 | A loosely worded command is slow or asks for approval | Settings ▸ Actions ▸ Understand loosely worded commands is Off, or its model is unavailable, so the planner took it |
 | Tool call is denied | Approve the HUD, or change the approval policy |
