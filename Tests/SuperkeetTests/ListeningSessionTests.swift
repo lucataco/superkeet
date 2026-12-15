@@ -218,7 +218,9 @@ final class ListeningSessionControllerTests: XCTestCase {
     }
 
     func testStopAllDiscardsSpeechAndCancelsRunsEvenOutsideListeningMode() async {
-        let fixture = makeFixture()
+        // Keep the endpoint fallback out of reach: on a slow runner the default 60 ms
+        // timer can end the take normally before Stop All gets the chance to cancel it.
+        let fixture = makeFixture(fallbackTimeout: .seconds(30))
         fixture.controller.begin()
         fixture.hear("Open Notes")
         await settle()
